@@ -43,7 +43,7 @@ head -c 16 /dev/urandom | xxd -ps
 ```
 4. Run `mtproto-proxy`:
 ```bash
-./mtproto-proxy -u nobody -p 8888 --http-stats -H 443 -S <secret> --aes-pwd proxy-secret proxy-multi.conf -M 1
+./mtproto-proxy -u nobody -p 8888 --http-stats -H 443 -S <secret> --aes-pwd proxy-secret proxy-multi.conf
 ```
 ... where:
 - `nobody` is the username. `mtproto-proxy` calls `setuid()` to drop privileges.
@@ -51,7 +51,7 @@ head -c 16 /dev/urandom | xxd -ps
 - `-p 8888 --http-stats` enables the local statistics listener on `127.0.0.1:8888`. Use `curl --fail http://127.0.0.1:8888/stats` or `wget -qO- http://127.0.0.1:8888/stats`. With `-6`, client sockets can accept IPv6 while statistics still use IPv4 loopback.
 - `<secret>` is the secret generated at step 3. Also you can set multiple secrets: `-S <secret1> -S <secret2>`.
 - `proxy-secret` and `proxy-multi.conf` are obtained at steps 1 and 2.
-- `1` is the number of workers. You can increase the number of workers, if you have a powerful server.
+- Omit `-M` (or use `-M 0`) to run a single process. Each additional worker opens its own connections to Telegram. On a small server, start with a single process and add workers only if measured load requires them.
 
 Also feel free to check out other options using `mtproto-proxy --help`.
 
