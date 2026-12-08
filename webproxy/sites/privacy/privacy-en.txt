@@ -1,0 +1,110 @@
+Downloader bots
+Privacy policy
+Version 2.1 — October 28, 2026
+
+This policy covers downloader bots and related services that link to this page. Each provision applies only when the relevant feature is enabled in that bot.
+
+1. Which services does this cover?
+This page describes information handling by downloader bots that link to this policy: media retrieval from links, file processing, music search and recognition, a personal music library, accounts, subscriptions, and support, where those features are enabled.
+
+Each bot is operated by its own administration team. To identify the operator or raise a privacy matter, use that bot’s support section. These bots are independent services, separate from Telegram and the platforms that provide content.
+
+This policy does not grant permission to use or redistribute someone else’s content. Report content that infringes rights through the same bot’s support.
+
+2. What information is received and stored?
+Information processed depends on how you use the bot and which features are enabled:
+
+
+
+Telegram account information
+Numeric user and chat IDs, first and last names, usernames, language, joining time, and time zone preferences, as made available by Telegram when you interact with the bot.
+
+Requests and media
+Messages, links, search terms, files, and audio or video samples you send for downloading, processing, or music recognition, along with message and file identifiers and processing results.
+
+Music library and preferences
+Search or activity history, downloads and recognition history, favorites, playlists, and settings stored to personalize the service.
+
+Accounts, subscriptions, and payments
+Balance, subscription type, transaction identifiers and status, amounts, receipts or information you submit for payment review, and discount, gift, and referral records.
+
+Support and operational information
+Ticket content and attachments, responses, request times and status, errors, usage, limits, required membership status, and referral or signup campaign information. Some activity events are linked to your user ID and are not necessarily anonymous.
+
+Normal use does not require sensitive information, passwords, Telegram login codes, or full card details. Information such as a phone number can be received if you send or explicitly share it.
+
+3. How is information used?
+Information is used to retrieve and deliver media, carry out requests, search for and identify music, show history and personal libraries, and provide relevant recommendations.
+
+Account and transaction information supports balances and subscriptions, payment verification, quotas and access controls, abuse prevention, and ticket replies. Operational information helps diagnose errors and improve performance.
+
+The bot may send or display service notices, reminders, broadcasts, offers, or advertising configured by its administrators. Referral, campaign, and activity information may be used to measure these features. This capability does not authorize spam or unsolicited messages.
+
+4. Who may have access to information?
+
+
+Telegram
+Messages and files are received and delivered through Telegram’s infrastructure and are also subject to Telegram’s own policies.
+
+Content and processing providers
+To carry out a request, links, search terms, content identifiers, or media samples may be sent to download, content, music metadata, or audio recognition services. Music recognition services such as Shazam and, when enabled, AudD may process audio samples.
+
+Payment and infrastructure providers
+When a payment feature is used, required information is sent to the payment provider. Data is also processed by the bot’s hosting, database, cache, and storage providers. Processing locations may be outside your country.
+
+Administrators and support
+People responsible for operating and supporting the bot may access relevant information to manage accounts, troubleshoot issues, review payments, and respond to requests. Disclosure may also be necessary to meet a valid legal requirement.
+
+Other services have independent privacy policies and retention practices. Before sending a private link or a file containing someone else’s information, consider its contents and the permissions you need.
+
+5. How long is information kept?
+There is no single retention period for all information. Download and conversion working files are temporary and have cleanup mechanisms after processing or error recovery. Technical failures may delay cleanup.
+
+Media caches, Telegram file identifiers, track metadata, and music archives may remain longer to support repeat delivery and avoid duplicate processing. A temporary working file does not mean cached copies, archives, or Telegram messages have been deleted.
+
+Profiles, preferences, and libraries support account features; tickets support customer service; financial records support transactions and legal obligations. Personal information retention must remain limited to what its stated purpose needs.
+
+Send deletion requests to the same bot’s support. Unnecessary personal data, or personal data subject to a deletion request, must be deleted without undue delay, unless retention is required by law.
+
+6. About information security
+Information is processed in the bot’s operational systems and the services it uses. Administrator and infrastructure provider access forms part of that processing. No transmission or storage method guarantees absolute security.
+
+Send only information needed for your request. Do not include passwords, login codes, wallet recovery phrases, or other confidential information in messages or files. Raise any concern about the security of your information through support.
+
+7. What choices do you have?
+Send requests for access, correction, or deletion of personal information to the same bot’s support. Any retention exception must be explained with a specific legal basis. Your legal rights vary by jurisdiction.
+
+Send a request from the Telegram account that owns the information. Verification of account control may be necessary to avoid deleting or disclosing someone else’s data. Do not send Telegram passwords or login codes for verification.
+
+You can stop using or block the bot. Deleting a chat or blocking the bot does not, by itself, delete database records. Send a separate deletion request to support. Data held by independent services is subject to their own procedures.
+
+8. Does this page use cookies or tracking?
+Reading this policy does not require an account or a form submission. The page’s code does not embed visitor analytics, advertising cookies, or third-party tracking scripts.
+
+Language, light or dark appearance, and text size preferences are saved only in your browser’s local storage. Clear this site’s data in your browser to remove them. Privacy request messages are not sent to a server or saved in local storage.
+
+Hosting and network providers may process ordinary technical information, such as IP addresses, request times, and browser details, for page delivery and security. External links are subject to the destination website’s policies.
+
+9. Changes and policy version
+This policy may be updated as features or data processing practices change. The date at the top of this page shows the last revision of the text. You can review the current version before sharing new information.
+
+This policy covers information handling only in the services described. It does not replace the policies of Telegram, source platforms, or other services. Age and usage requirements of Telegram and relevant services also apply.
+
+10. Contact and privacy requests
+For privacy questions or requests, open the bot that directed you to this page and message its support through its menu or support section. That bot’s administrators are responsible for handling the request.
+
+Describe your request, the feature used, and any necessary context. For a request about your own data, write from the account that owns it. This web page does not register support tickets directly.
+
+Common questions
+
+Does deleting a chat also delete my account data?
+No. Deleting a Telegram conversation does not itself delete information stored by the bot. Send a separate request to support to delete your personal information.
+
+Are files deleted immediately and permanently?
+Working files, caches, archives, and Telegram message copies differ. Working files have cleanup mechanisms, but some copies and records are kept longer for bot features. See the retention section.
+
+Do I need to share a password or login code for deletion?
+No. Message the same bot’s support from your account. Do not share a password, Telegram login code, or wallet recovery phrase.
+
+Where does the request prepared here get sent?
+It is not sent anywhere automatically. This page prepares and copies a message; you must send it through the bot’s support section.

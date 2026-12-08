@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="A small interactive atlas of sound.">
-  <title>Signal Room — A sound atlas</title>
+  <title>Signal Room — A tuning room</title>
   <link rel="stylesheet" href="style.css">
   <script src="sound.js" defer></script>
   <link rel="icon" href="data:,">
@@ -19,12 +19,12 @@
     <section class="hero" aria-labelledby="title">
       <div class="intro">
         <p class="label">An interactive sound atlas</p>
-        <h1 id="title">Sound,<br>in <em>focus.</em></h1>
+        <h1 id="title">The tuning<br><em>room.</em></h1>
         <p>Listen to three pitches and hear how the same kind of wave changes as it moves faster.</p>
         <a class="scroll-link" href="#listen">Open the listening room <span aria-hidden="true">↓</span></a>
       </div>
       <section id="listen" class="player" aria-labelledby="player-title">
-        <div class="player-top"><h2 id="player-title">Listening room</h2><p id="frequency">220 Hz</p></div>
+        <div class="player-top"><h2 id="player-title">Tone generator</h2><p id="frequency">220 Hz</p></div>
         <div class="graph" aria-hidden="true"><canvas id="wave" width="600" height="144"></canvas></div>
         <fieldset>
           <legend>Choose a pitch</legend>
@@ -34,8 +34,10 @@
             <label><input type="radio" name="pitch" value="880">High</label>
           </div>
         </fieldset>
+        <label class="volume" for="volume">Volume <output id="volume-value" for="volume">40%</output></label>
+        <input id="volume" type="range" min="0" max="100" value="40">
         <button id="play" type="button" disabled><span aria-hidden="true">▷</span> Play tone</button>
-        <p class="status" id="status" role="status">Plays for one second at low volume.</p>
+        <p class="status" id="status" role="status">Each tone plays for one second.</p>
         <noscript><p>Enable JavaScript to play the tones.</p></noscript>
       </section>
     </section>
@@ -48,6 +50,6 @@
       </div>
     </section>
   </main>
-  <footer class="shell"><a class="logo" href="#top">Signal Room</a><a href="#top">Back to top ↑</a></footer>
+  <footer class="shell"><a class="logo" href="#top">Signal Room</a><nav aria-label="Footer"><a href="/privacy/">Privacy</a><a href="#top">Back to top ↑</a></nav></footer>
 </body>
 </html>

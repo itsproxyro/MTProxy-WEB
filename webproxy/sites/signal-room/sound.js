@@ -5,6 +5,8 @@ const drawing = wave.getContext("2d");
 const frequency = document.querySelector("#frequency");
 const play = document.querySelector("#play");
 const status = document.querySelector("#status");
+const level = document.querySelector("#volume");
+const levelValue = document.querySelector("#volume-value");
 const pitches = document.querySelectorAll('input[name="pitch"]');
 let audio;
 let playing = false;
@@ -26,11 +28,12 @@ function draw() {
     drawing.lineTo(x, y);
   }
   drawing.lineWidth = 3;
-  drawing.strokeStyle = "#c6b6ff";
+  drawing.strokeStyle = "#f6b88a";
   drawing.stroke();
 }
 
 for (const pitch of pitches) pitch.addEventListener("change", draw);
+level.addEventListener("input", () => { levelValue.value = level.value + "%"; });
 draw();
 
 const AudioEngine = window.AudioContext || window.webkitAudioContext;
@@ -50,13 +53,13 @@ if (AudioEngine) {
       const now = audio.currentTime;
       tone.frequency.value = pitch;
       volume.gain.setValueAtTime(0, now);
-      volume.gain.linearRampToValueAtTime(0.10, now + 0.05);
+      volume.gain.linearRampToValueAtTime(0.18 * Number(level.value) / 100, now + 0.05);
       volume.gain.linearRampToValueAtTime(0, now + 1);
       tone.connect(volume).connect(audio.destination);
       tone.addEventListener("ended", () => {
         tone.disconnect();
         volume.disconnect();
-        status.textContent = "Plays for one second at low volume.";
+        status.textContent = "Each tone plays for one second.";
         playing = false;
         play.disabled = false;
       }, { once: true });
