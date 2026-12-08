@@ -28,6 +28,7 @@ UNIT_DIR = Path("/etc/systemd/system")
 BACKEND = "mtproxy-web-backend.service"
 RELAY = "mtproxy-web-relay.service"
 TIMER = "mtproxy-web-refresh.timer"
+DASHBOARD = "mtproxy-web-stats.service"
 UNITS = (BACKEND, RELAY, "mtproxy-web-refresh.service", TIMER)
 TELEGRAM_FILES = {
     "proxy-secret": "https://core.telegram.org/getProxySecret",
@@ -38,15 +39,31 @@ BINARIES = ("tproxy-server", "mtproto-proxy")
 SCRIPTS = ("run-backend.sh", "webproxyctl.py")
 SOURCE = Path(__file__).resolve().parent
 DEFAULT_CADDYFILE = Path("/etc/caddy/Caddyfile")
-THEMES = ("stillwater", "formline", "signal-room")
+DEFAULT_THEMES = ("stillwater", "formline", "signal-room")
+THEMES = (*DEFAULT_THEMES, "privacy")
 BUILD_PACKAGES = ("build-essential", "libssl-dev", "zlib1g-dev", "ca-certificates", "curl", "iproute2")
 CADDY_APT = "https://dl.cloudsmith.io/public/caddy/stable"
 CADDY_IMPORT = f"import {CONFIG}/Caddyfile"
 HTTP = build_opener(ProxyHandler({}))
+TERMINAL_COLORS = {"info": "36", "ready": "32", "wait": "33", "error": "31"}
 
 
-def run(*command):
-    subprocess.run(command, check=True)
+def status_line(label, message, tone="info", stream=None):
+    stream = sys.stdout if stream is None else stream
+    heading = f"[{label}]"
+    if stream.isatty() and "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb":
+        heading = f"\033[1;{TERMINAL_COLORS[tone]}m{heading}\033[0m"
+    print(f"  {heading} {message}", file=stream, flush=True)
+
+
+def run(*command, quiet=False):
+    if not quiet:
+        subprocess.run(command, check=True)
+        return
+    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False)
+    if result.returncode:
+        print(result.stdout, file=sys.stderr, end="")
+        result.check_returncode()
 
 
 def systemctl(*arguments):
@@ -186,7 +203,7 @@ def unit_sources():
     return paths
 
 
-def copy_public_site(source, dest):
+def copy_public_site(source, dest, omit=()):
     source = source.resolve(strict=True)
     if dest.is_relative_to(source):
         raise ValueError("The public website cannot contain its own installation directory.")
@@ -194,7 +211,7 @@ def copy_public_site(source, dest):
         raise ValueError("The public website must contain index.html at its root.")
     for path in source.rglob("*"):
         relative = path.relative_to(source)
-        if any(part.startswith(".") for part in relative.parts):
+        if relative.parts[0] in omit or any(part.startswith(".") for part in relative.parts):
             continue
         if path.is_symlink() or not (path.is_dir() or path.is_file()):
             raise ValueError(f"Public site includes a symlink or a special file: {relative}")
@@ -203,6 +220,19 @@ def copy_public_site(source, dest):
             target.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
             shutil.copyfile(path, target)
             target.chmod(0o644)
+
+
+def copy_bundled_site(theme, dest):
+    templates = SOURCE / "sites"
+    omit = ("source", "README_FA.md")
+    copy_public_site(templates / theme, dest, omit=omit if theme == "privacy" else ())
+    if theme != "privacy":
+        copy_public_site(templates / "privacy", dest / "privacy", omit=omit)
+
+
+def public_index(settings):
+    root = settings.get("public_dir")
+    return Path(root) / "index.html" if root else None
 
 
 def download_telegram_config():
@@ -306,7 +336,188 @@ def reload_caddy(caddy, path, admin):
     command = [caddy, "reload", "--config", str(path), "--adapter", "caddyfile"]
     if admin:
         command.extend(("--address", admin))
-    run(*command)
+    run(*command, quiet=True)
+
+
+def caddy_version(caddy):
+    raw = subprocess.check_output((caddy, "version"), text=True)
+    found = re.search(r"\bv?(\d+)\.(\d+)\.(\d+)\b", raw)
+    return tuple(map(int, found.groups())) if found else (0, 0, 0)
+
+
+def update_packaged_caddy(caddy):
+    if Path(caddy).resolve() != Path("/usr/bin/caddy").resolve() or missing_packages(("caddy",)):
+        raise ValueError("Update the active custom Caddy installation to 2.11 or newer, then rerun stats enable.")
+    status_line("CADDY", "Checking for a newer signed Caddy package")
+    if Path("/etc/apt/sources.list.d/caddy-stable.list").exists():
+        apt("update")
+    else:
+        add_caddy_repository()
+    apt("install", "-y", "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold",
+        "--only-upgrade", "caddy")
+    return caddy_version(caddy)
+
+
+def dashboard_caddy(fragment, relay_port, dashboard_port, public_ip, version):
+    fragment = re.sub(r"(?ms)^    # BEGIN MTProxy dashboard\n.*?^    # END MTProxy dashboard\n", "", fragment)
+    fragment = re.sub(r"(?ms)^# BEGIN MTProxy dashboard IP\n.*?^# END MTProxy dashboard IP\n?", "", fragment)
+    anchor = f"    reverse_proxy 127.0.0.1:{relay_port} {{\n"
+    if fragment.count(anchor) != 1 or "# BEGIN MTProxy dashboard" in fragment:
+        raise ValueError("The WEB Caddyfile fragment must have one matching relay reverse_proxy block.")
+    skip = "log_skip" if version >= (2, 8, 0) else "skip_log"
+    route = ("    @mtproxy_stats path /stats /stats/*\n"
+             f"    {skip} @mtproxy_stats\n"
+             "    handle @mtproxy_stats {\n"
+             f"        reverse_proxy 127.0.0.1:{dashboard_port}\n"
+             "    }\n")
+    fragment = fragment.replace(anchor, "    # BEGIN MTProxy dashboard\n" + route +
+                                "    # END MTProxy dashboard\n" + anchor, 1)
+    if public_ip:
+        fragment = fragment.rstrip() + (
+            "\n# BEGIN MTProxy dashboard IP\n"
+            f"https://{public_ip} {{\n"
+            "    tls {\n"
+            "        issuer acme https://acme-v02.api.letsencrypt.org/directory {\n"
+            "            profile shortlived\n"
+            "            disable_tlsalpn_challenge\n"
+            "        }\n"
+            "    }\n" + route +
+            "    handle {\n"
+            "        respond 404\n"
+            "    }\n"
+            "}\n# END MTProxy dashboard IP\n"
+        )
+    return fragment
+
+
+def show_dashboard(_args=None):
+    settings_path = CONFIG / "dashboard.json"
+    if not settings_path.is_file():
+        status_line("STATS", "Enable the dashboard with: python3 webproxy/webproxyctl.py stats enable")
+        return
+    try:
+        key = (CONFIG / "dashboard.key").read_text().strip()
+    except PermissionError:
+        status_line("STATS", "Use sudo /opt/mtproxy-web/bin/webproxyctl.py stats link to view the private URL.")
+        return
+    settings = read_json(settings_path)
+    if not re.fullmatch(r"[A-Za-z0-9_-]{43}", key):
+        raise ValueError("The dashboard key is invalid. Run stats enable --rotate to replace it.")
+    status_line("STATS", "Private dashboard · keep these links private")
+    print(f"https://{settings['domain']}/stats/{key}/")
+    if settings.get("ip"):
+        print(f"https://{settings['ip']}/stats/{key}/")
+
+
+def dashboard_assets():
+    files = {
+        APP / "bin/dashboard_server.py": SOURCE / "dashboard_server.py",
+        UNIT_DIR / DASHBOARD: SOURCE / "systemd" / DASHBOARD,
+    }
+    for name in ("index.html", "dashboard.css", "dashboard.js"):
+        files[APP / "stats" / name] = SOURCE / "stats" / name
+    for name in ("Vazirmatn-Regular.woff", "Vazirmatn-Bold.woff", "OFL.txt"):
+        files[APP / "stats" / name] = SOURCE / "sites/privacy/fonts" / name
+    return {path: source.read_bytes() for path, source in files.items()}
+
+
+def dashboard_ready(port, key):
+    address = f"http://127.0.0.1:{port}/stats/{key}/"
+    deadline = time.monotonic() + 8
+    while True:
+        try:
+            with HTTP.open(address, timeout=.5) as response:
+                if response.geturl() == address and response.status == 200 and b"<title>" in response.read(2048):
+                    return
+        except OSError:
+            pass
+        if time.monotonic() >= deadline:
+            raise RuntimeError("The local dashboard service did not start. See journalctl -u mtproxy-web-stats.")
+        time.sleep(.15)
+
+
+def enable_dashboard(args):
+    relay_settings = read_json(CONFIG / "relay.json")
+    caddy = shutil.which("caddy")
+    if not caddy:
+        raise ValueError("Install Caddy or add its executable to the command path.")
+    live = args.caddyfile.resolve(strict=True)
+    if CADDY_IMPORT.encode() not in live.read_bytes():
+        raise ValueError("The active Caddyfile must import the WEB Proxy fragment. Check --caddyfile.")
+
+    version = caddy_version(caddy)
+    settings_path = CONFIG / "dashboard.json"
+    key_path = CONFIG / "dashboard.key"
+    previous = read_json(settings_path) if settings_path.is_file() else {}
+    public_ip = str(args.ip) if args.ip else previous.get("ip")
+    if public_ip:
+        public_ip = str(valid_public_ipv4(public_ip))
+        if version < (2, 11, 0) and args.update_caddy:
+            version = update_packaged_caddy(caddy)
+        if version < (2, 11, 0):
+            if previous.get("ip"):
+                raise ValueError("The existing IP route requires Caddy 2.11 or newer.")
+            public_ip = None
+            status_line("IP", "Caddy 2.11 or newer is required for public IP TLS. Enabling the domain URL.", "wait")
+    port = previous.get("listen_port", 18182)
+    if not previous:
+        check_ports((port,))
+    native_port = args.native_port if args.native_port is not None else previous.get("native_port", 8888)
+    web_port = int(backend_environment().get("WEB_STATS_PORT") or 0) or None
+    if native_port == web_port:
+        status_line("NATIVE", "That port belongs to the WEB backend. Set --native-port to the native process's -p port.", "wait")
+    relay_port = int(relay_settings["listen"].rsplit(":", 1)[1])
+    admin_port = int(relay_settings["admin_listen"].rsplit(":", 1)[1])
+    key = secrets.token_urlsafe(32) if args.rotate or not key_path.exists() else key_path.read_text().strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{43}", key):
+        raise ValueError("The dashboard key is invalid. Run stats enable --rotate to replace it.")
+    settings = {"domain": relay_settings["public_hostname"], "ip": public_ip, "listen_port": port,
+                "native_port": native_port, "web_port": web_port, "relay_port": admin_port}
+    fragment_path = CONFIG / "Caddyfile"
+    files = dashboard_assets() | {
+        settings_path: json.dumps(settings, indent=2) + "\n",
+        key_path: key + "\n",
+        fragment_path: dashboard_caddy(fragment_path.read_text(), relay_port, port, public_ip, version),
+    }
+    backups = {}
+    for path in files:
+        if path.exists():
+            info = path.stat()
+            backups[path] = (path.read_bytes(), stat.S_IMODE(info.st_mode), (info.st_uid, info.st_gid))
+    was_running = subprocess.run(("systemctl", "is-active", "--quiet", DASHBOARD), check=False).returncode == 0
+    (APP / "stats").mkdir(mode=0o755, exist_ok=True)
+    reload_attempted = False
+    status_line("STATS", "Installing the local stats service and validating Caddy")
+    try:
+        for path, data in files.items():
+            _, old_mode, owner = backups.get(path, (None, 0o644, None))
+            atomic_write(path, data, 0o400 if path == key_path else old_mode, owner)
+        run(caddy, "validate", "--config", str(live), "--adapter", "caddyfile", quiet=True)
+        systemctl("daemon-reload")
+        systemctl("restart", DASHBOARD)
+        dashboard_ready(port, key)
+        reload_attempted = True
+        reload_caddy(caddy, live, args.caddy_admin)
+        systemctl("enable", "--quiet", DASHBOARD)
+    except BaseException:
+        for path in files:
+            if path in backups:
+                atomic_write(path, *backups[path])
+            else:
+                path.unlink(missing_ok=True)
+        quiet_systemctl("daemon-reload")
+        if was_running:
+            quiet_systemctl("restart", DASHBOARD)
+        else:
+            quiet_systemctl("disable", "--now", DASHBOARD)
+        if reload_attempted:
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                reload_caddy(caddy, live, args.caddy_admin)
+        raise
+    status_line("STATS", "Dashboard enabled", "ready")
+    if public_ip:
+        status_line("IP", "The direct IP link will work once Caddy obtains its certificate.", "wait")
+    show_dashboard()
 
 
 def command_output(*command):
@@ -364,6 +575,7 @@ def add_caddy_repository():
 
 
 def prepare(_args):
+    status_line("SETUP", "Checking Caddy, TCP ports, and build dependencies")
     unit_sources()
     if platform.machine() != "x86_64" or not Path("/run/systemd/system").is_dir() or not shutil.which("apt-get"):
         raise ValueError("Run on an x86-64 Ubuntu or Debian server with systemd and APT.")
@@ -384,10 +596,10 @@ def prepare(_args):
     caddy = shutil.which("caddy")
     if not caddy or not DEFAULT_CADDYFILE.is_file():
         raise ValueError(f"The standard Caddy service requires a Caddy executable and {DEFAULT_CADDYFILE}.")
-    run(caddy, "validate", "--config", str(DEFAULT_CADDYFILE), "--adapter", "caddyfile")
+    run(caddy, "validate", "--config", str(DEFAULT_CADDYFILE), "--adapter", "caddyfile", quiet=True)
     check_public_ports()
     systemctl("start", "caddy.service")
-    run("bash", str(SOURCE / "build.sh"), "--if-needed")
+    run("bash", str(SOURCE / "build.sh"))
 
 
 def resolve_nat(args):
@@ -418,7 +630,7 @@ def resolve_nat(args):
         addresses = ", ".join(str(address) for address in sorted(records))
         raise ValueError(f"DNS A for {args.domain} resolves to {addresses or 'no IPv4 address'}. "
                          f"It must point directly to {public}. Use --public-ip if the origin differs from the detected IP.")
-    print(f"DNS A verified: {args.domain} -> {public}", flush=True)
+    status_line("DNS", f"{args.domain} resolves to {public}", "ready")
     return mapping
 
 
@@ -427,10 +639,10 @@ def serve_existing(args):
     if settings["public_hostname"] != args.domain:
         raise ValueError(f"WEB Proxy is installed for {settings['public_hostname']}. Use that hostname on this server.")
     if args.theme:
-        current = APP / "site/index.html"
+        current = public_index(settings)
         requested = SOURCE / "sites" / args.theme / "index.html"
-        if not current.is_file() or current.read_bytes() != requested.read_bytes():
-            raise ValueError("--theme selects the website on first installation. This installation already has a site.")
+        if not current or not current.is_file() or current.read_bytes() != requested.read_bytes():
+            raise ValueError("Use upgrade --theme NAME to change the theme on an existing installation.")
     if args.carrier and args.carrier != read_json(CONFIG / "profiles.json")["profiles"][0]["carrier_mode"]:
         raise ValueError("Use webproxyctl.py carrier MODE to change the carrier on an existing installation.")
     if (args.nat_info or args.public_ip) and (resolve_nat(args) or "") != backend_environment().get("WEB_NAT_INFO", ""):
@@ -441,8 +653,8 @@ def serve_existing(args):
 
 
 def wait_for_https(domain, timeout):
-    index = APP / "site/index.html"
-    expected = index.read_bytes() if index.is_file() and read_json(CONFIG / "relay.json").get("public_dir") else None
+    index = public_index(read_json(CONFIG / "relay.json"))
+    expected = index.read_bytes() if index else None
     deadline = time.monotonic() + timeout
     while True:
         remaining = max(0.1, deadline - time.monotonic())
@@ -471,20 +683,23 @@ def start(args):
         if shutil.which("ss"):
             check_public_ports()
         mapping = resolve_nat(args)
-        theme = args.theme or secrets.choice(THEMES)
+        theme = args.theme or secrets.choice(DEFAULT_THEMES)
         website = SOURCE / "sites" / theme
         if not (website / "index.html").is_file():
             raise ValueError(f"The checkout is missing the bundled template at {website}.")
         prepare(args)
-        install(argparse.Namespace(domain=args.domain, site_dir=website, site_upstream=None,
+        install(argparse.Namespace(domain=args.domain, site_dir=website, site_upstream=None, theme=theme,
                                    caddyfile=DEFAULT_CADDYFILE, caddy_admin=None,
                                    ports=(18180, 18181, 12398), stats_port=None,
                                    nat_info=mapping, carrier=args.carrier or "https", quiet=True))
-        print(f"Public site: {theme}", flush=True)
-    print(f"Waiting for https://{args.domain}/", flush=True)
+        status_line("SITE", f"Published {theme}", "ready")
+    status_line("TLS", f"Waiting for https://{args.domain}/", "wait")
     wait_for_https(args.domain, args.https_wait)
-    print(f"WEB Proxy is ready at https://{args.domain}/")
+    status_line("READY", f"WEB proxy at https://{args.domain}/", "ready")
+    status_line("TELEGRAM", "Connection links")
     show_link(include_https=True)
+    if (CONFIG / "dashboard.json").is_file():
+        show_dashboard()
 
 
 def install(args):
@@ -536,7 +751,10 @@ def install(args):
             "profiles_file": f"/run/credentials/{RELAY}/profiles.json",
         }
         if args.site_dir:
-            copy_public_site(args.site_dir, APP / "site")
+            if getattr(args, "theme", None):
+                copy_bundled_site(args.theme, APP / "site")
+            else:
+                copy_public_site(args.site_dir, APP / "site")
             config["public_dir"] = str(APP / "site")
         else:
             config["public_upstream"] = args.site_upstream
@@ -559,7 +777,7 @@ def install(args):
         try:
             with os.fdopen(fd, "wb") as stream:
                 stream.write(updated)
-            run(caddy, "validate", "--config", candidate, "--adapter", "caddyfile")
+            run(caddy, "validate", "--config", candidate, "--adapter", "caddyfile", quiet=True)
         finally:
             os.unlink(candidate)
 
@@ -572,8 +790,8 @@ def install(args):
         atomic_write(live_caddyfile, updated, mode, owner)
         caddy_changed = True
         reload_caddy(caddy, live_caddyfile, args.caddy_admin)
-        systemctl("enable", BACKEND, RELAY)
-        systemctl("enable", "--now", TIMER)
+        systemctl("enable", "--quiet", BACKEND, RELAY)
+        systemctl("enable", "--quiet", "--now", TIMER)
     except BaseException:
         if caddy_changed:
             live = live_caddyfile.read_bytes()
@@ -594,14 +812,16 @@ def install(args):
         raise
 
     if not getattr(args, "quiet", False):
-        print(f"WEB Proxy installed for {args.domain}. Caddy may still be obtaining its certificate.")
-        print(f"MTProxy stats: http://127.0.0.1:{stats_port}/stats")
+        status_line("WEB", f"Installed for {args.domain}", "ready")
+        status_line("TLS", "Caddy manages the public certificate", "wait")
+        status_line("TELEGRAM", "Connection link")
         show_link()
 
 
 def upgrade(args):
     programs = package_programs()
-    settings = read_json(CONFIG / "relay.json")
+    config_path = CONFIG / "relay.json"
+    settings = read_json(config_path)
     env_path = CONFIG / "backend.env"
     env = backend_environment()
     reserved = (int(settings["listen"].rsplit(":", 1)[1]),
@@ -610,8 +830,20 @@ def upgrade(args):
     stats_port = choose_stats_port(args.stats_port, reserved, current)
     backups = {APP / "bin" / name: ((APP / "bin" / name).read_bytes(), 0o755) for name in programs}
     backups[env_path] = (env_path.read_bytes(), 0o644)
+    theme_root = APP / "themes"
+    previous_site = Path(settings["public_dir"]) if settings.get("public_dir") else None
+    new_site = None
     restarting = False
     try:
+        if args.theme:
+            backups[config_path] = (config_path.read_bytes(), stat.S_IMODE(config_path.stat().st_mode))
+            theme_root.mkdir(exist_ok=True, mode=0o755)
+            new_site = Path(tempfile.mkdtemp(prefix=f"{args.theme}-", dir=theme_root))
+            new_site.chmod(0o755)
+            copy_bundled_site(args.theme, new_site)
+            settings.pop("public_upstream", None)
+            settings["public_dir"] = str(new_site)
+            write_json(config_path, settings, backups[config_path][1])
         for name, program in programs.items():
             atomic_write(APP / "bin" / name, program.read_bytes(), 0o755)
         env["WEB_STATS_PORT"] = stats_port
@@ -625,20 +857,24 @@ def upgrade(args):
             atomic_write(path, data, mode)
         if restarting:
             quiet_systemctl("restart", BACKEND, RELAY)
+        if new_site:
+            shutil.rmtree(new_site, ignore_errors=True)
         raise
-    print(f"WEB Proxy upgraded. MTProxy stats: http://127.0.0.1:{stats_port}/stats")
+    if new_site and previous_site and previous_site.parent == theme_root:
+        shutil.rmtree(previous_site, ignore_errors=True)
+    status_line("WEB", "Upgrade complete · relay and backend ready", "ready")
+    if (CONFIG / "dashboard.json").is_file():
+        show_dashboard()
 
 
 def check(args):
     relay_ready()
     settings = read_json(CONFIG / "relay.json")
-    print("Local relay and backend listeners are ready.")
-    stats_port = backend_environment().get("WEB_STATS_PORT")
-    if stats_port:
-        print(f"MTProxy stats responded: http://127.0.0.1:{stats_port}/stats")
+    status_line("WEB", "Relay, backend, and configured statistics are ready", "ready")
     if args.public:
         with HTTP.open("https://" + settings["public_hostname"] + "/", timeout=10) as response:
-            print(f"Public website responded with HTTPS {response.status}.")
+            status_line("HTTPS", f"{settings['public_hostname']} · HTTP {response.status}", "ready")
+    show_dashboard()
 
 
 def change_carrier(args):
@@ -706,11 +942,23 @@ def main():
     start_parser.set_defaults(handler=start)
     upgrade_parser = sub.add_parser("upgrade")
     upgrade_parser.add_argument("--stats-port", type=valid_port)
+    upgrade_parser.add_argument("--theme", choices=THEMES, help="replace the public site with a bundled theme")
     upgrade_parser.set_defaults(handler=upgrade)
     check_parser = sub.add_parser("check")
     check_parser.add_argument("--public", action="store_true")
     check_parser.set_defaults(handler=check)
     sub.add_parser("link").set_defaults(handler=lambda _args: show_link())
+    stats_parser = sub.add_parser("stats", help="manage the private browser dashboard")
+    stats_actions = stats_parser.add_subparsers(dest="stats_action", required=True)
+    stats_actions.add_parser("link", help="print the private dashboard URLs").set_defaults(handler=show_dashboard)
+    stats_enable = stats_actions.add_parser("enable", help="publish statistics through Caddy")
+    stats_enable.add_argument("--ip", type=valid_public_ipv4, help="also publish over a public IPv4 TLS certificate")
+    stats_enable.add_argument("--native-port", type=valid_port, help="the native proxy's -p statistics port")
+    stats_enable.add_argument("--rotate", action="store_true", help="replace the dashboard key")
+    stats_enable.add_argument("--update-caddy", action="store_true", help="update packaged Caddy if IP TLS needs it")
+    stats_enable.add_argument("--caddyfile", type=Path, default=DEFAULT_CADDYFILE)
+    stats_enable.add_argument("--caddy-admin")
+    stats_enable.set_defaults(handler=enable_dashboard)
     carrier_parser = sub.add_parser("carrier")
     carrier_parser.add_argument("mode", choices=CARRIERS)
     carrier_parser.set_defaults(handler=change_carrier)
@@ -731,5 +979,5 @@ if __name__ == "__main__":
     try:
         main()
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
-        print(f"WEB Proxy: {error}", file=sys.stderr)
+        status_line("ERROR", str(error), "error", stream=sys.stderr)
         sys.exit(1)

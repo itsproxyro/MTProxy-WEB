@@ -7,7 +7,7 @@ This package adds a dedicated HTTPS hostname for Telegram's **WEB** proxy type. 
 - An x86-64 Ubuntu or Debian server with systemd, APT and Python 3.10 or later. Ubuntu 22.04/24.04 and Debian 12/13 meet these requirements.
 - A DNS-only A record for the WEB hostname pointing to the server's public IPv4. Any AAAA record must reach the same server over IPv6.
 - Inbound TCP ports 80 and 443 for Caddy and public HTTPS. The installer reports conflicts with existing listeners before installing Caddy. A native MTProxy started with `-H 443` needs a different port and updated native links, or use a separate server for WEB.
-- Build-time outbound access to APT, GitHub and Go, and runtime access to Telegram upstreams.
+- APT access to install the compiler and Caddy if needed. The relay source and assets are included in the repository. The server needs access to its certificate authority and Telegram upstreams.
 
 ## Start with one command
 
@@ -19,7 +19,7 @@ sudo bash webproxy/start.sh webproxy.example.com
 
 Caddy is installed through APT if needed. The command checks DNS, detects the NAT mapping, builds the programs, installs the services and selects one of three responsive public websites. It waits for the selected site to respond over trusted HTTPS before printing the Telegram links. The proxy secret is stored in the local service configuration. Open a link in a Telegram client that supports WEB.
 
-The selected design and client secret persist. Rerun the same command to start an existing deployment or retry after a DNS or certificate issue. To choose the template when installing, pass `--theme stillwater`, `--theme formline`, or `--theme signal-room`. All template assets are served locally. Photo credits are in [sites/README.md](sites/README.md).
+The selected design and client secret persist. Rerun the same command to start an existing deployment or retry after a DNS or certificate issue. Choose `--theme stillwater`, `--theme formline`, or `--theme signal-room`, or use `--theme privacy` for the supplied bilingual privacy center as the homepage. The three editorial themes also include the privacy center at `/privacy/`. All template assets are served locally. See [sites/README.md](sites/README.md) for branding and credits.
 
 On hosts with a separate incoming and outgoing public address, set `--public-ip PUBLIC_IPV4` or specify the full mapping with `--nat-info LOCAL_IPV4:PUBLIC_IPV4`. Caddy obtains the certificate once DNS and inbound connectivity are ready. The default HTTPS wait is 90 seconds and can be extended with `--https-wait SECONDS`. The start command checks the A record at initial installation. DNS is managed at your DNS provider.
 
@@ -52,7 +52,7 @@ Replace the example hostname and site directory. Set `--site-upstream http://127
 | `--nat-info LOCAL_IPV4:PUBLIC_IPV4` | Provide the address mapping if the backend runs behind NAT. |
 | `--carrier https` | Set the carrier. Supported values include `https`, `https-lanes`, `websocket`, and `websocket-lanes`. |
 
-The relay is pinned as a Git submodule at `webproxy/tproxy-server`. Run `git submodule update --init` to check out its source. With a ZIP download or an uninitialized submodule, the build uses a checksum-verified archive of the same upstream revision. The build runs the upstream Go tests and builds both programs. It uses an installed Go 1.20 or newer, or downloads a pinned and checksum-verified Go release. Set `TPROXY_GO=/path/to/go` to select a compiler.
+`webproxy/relay` contains the C implementation of the Telegram WEB relay and the bridge script embedded in its binary. `webproxy/build.sh` compiles both programs from the checkout using the C toolchain and system OpenSSL. Run `python3 -m unittest discover -s webproxy/tests` after building to exercise the installation logic and relay protocol. See [relay/README.md](relay/README.md) for details.
 
 The installer validates the Caddyfile with the added hostname before reloading it. It installs independent units for the relay and backend and a daily Telegram route refresh timer. If the Caddyfile references environment variables, run the installer with the same values that the active Caddy service uses. Keep any Caddy request-read timeout above the relay's 25-second long poll.
 
@@ -67,15 +67,29 @@ sudo python3 webproxy/webproxyctl.py upgrade
 
 This preserves the existing hostname, secret, public site, configuration, and Caddyfile. The WEB services restart and clients reconnect. If validation or startup fails, the previous executables and backend configuration are restored. An existing native MTProxy service is independent of the upgrade.
 
+Add `--theme privacy` to the upgrade command to replace the public site with the bilingual privacy center. `--theme stillwater`, `--theme formline`, and `--theme signal-room` select the redesigned editorial sites. Template changes keep the hostname and the client secret.
+
 ## Connect and check statistics
 
 ```bash
 sudo /opt/mtproxy-web/bin/webproxyctl.py link
 /opt/mtproxy-web/bin/webproxyctl.py check --public
-curl --fail http://127.0.0.1:8888/stats
 ```
 
-Use the stats port printed by the installer or the check command. If an existing native proxy already owns port 8888, its endpoint continues to use that port and the WEB backend uses 18888 by default. The native stats listener binds to `127.0.0.1` in both IPv4-only and dual-stack client modes. The relay's separate private admin endpoint is on port 18181 by default.
+### Private browser dashboard
+
+After starting or upgrading WEB, enable the dashboard from the checkout. The native port is the value of `-p` on your native MTProxy command. Start that process with `--http-stats`.
+
+```bash
+sudo python3 webproxy/webproxyctl.py stats enable --native-port 8888
+sudo /opt/mtproxy-web/bin/webproxyctl.py stats link
+```
+
+The dashboard combines both MTProxy processes and the WEB relay. It shows live counters and the original outputs with search, copy, and text download. Caddy serves the dashboard over HTTPS. The dashboard reads both stats listeners and the relay admin endpoint on loopback.
+
+To also open the dashboard directly at the server's public IPv4, pass `--ip PUBLIC_IPV4` to `stats enable`. This adds an HTTPS site on TCP 443 and asks Let's Encrypt for a short-lived IP certificate using TCP 80. Use Caddy 2.11 or newer. To let the command update a distro-packaged Caddy through its signed APT repository when needed, pass `--update-caddy`. The domain URL also works while the IP certificate is being issued.
+
+The private URLs share a random key. Treat them like a password. Run the same enable command with `--rotate` to issue new URLs. With a custom Caddy configuration, pass the active `--caddyfile` and `--caddy-admin` if needed.
 
 Open the printed `tg://webproxy` link in a Telegram client that supports **WEB**. The check command verifies the local backend, native stats, the relay, and the HTTPS website. To check upstream Telegram connectivity, open a chat in Telegram and send and receive a file. If HTTPS works but Telegram traffic stalls, check backend reachability to the Telegram servers and the NAT mapping.
 
@@ -92,14 +106,14 @@ sudo /opt/mtproxy-web/bin/webproxyctl.py carrier https-lanes
 sudo /opt/mtproxy-web/bin/webproxyctl.py carrier https
 ```
 
-The pinned relay defaults to 128 concurrent WEB sessions. Measure transfer time and connection stability on the client networks you serve before widening a rollout. Keep bridge query strings and authorization headers out of the public vhost's access logs.
+The relay allows up to 128 concurrent WEB sessions. Keep bridge query strings and authorization headers out of the public vhost's access logs.
 
 ## Stop the WEB service
 
 Remove the exact line `import /etc/mtproxy-web/Caddyfile` from the active Caddyfile, then validate and reload that file. Disable the separate WEB units:
 
 ```bash
-sudo systemctl disable --now mtproxy-web-refresh.timer mtproxy-web-relay.service mtproxy-web-backend.service
+sudo systemctl disable --now mtproxy-web-stats.service mtproxy-web-refresh.timer mtproxy-web-relay.service mtproxy-web-backend.service
 ```
 
 The pre-install Caddyfile snapshot is at `/etc/mtproxy-web/Caddyfile.before`. Removing only the import preserves any later changes to the active file.
