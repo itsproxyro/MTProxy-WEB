@@ -1,0 +1,8 @@
+[Unit]
+Description=Refresh Telegram routes for the WEB Proxy backend
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/mtproxy-web/bin/webproxyctl.py refresh

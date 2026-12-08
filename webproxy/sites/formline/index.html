@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en" id="top">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Formline is a visual journal about materials, structure and the spaces between.">
+  <title>Formline — The space between</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="filter.js" defer></script>
+  <link rel="icon" href="data:,">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="shell">
+    <a class="logo" href="#top"><span aria-hidden="true"></span>Formline</a>
+    <nav aria-label="Main navigation"><a href="#studies">Studies</a><a href="#about">About</a></nav>
+  </header>
+  <main id="main" class="shell">
+    <section class="hero" aria-labelledby="title">
+      <figure><img src="architecture.webp" alt="Concrete steps and columns lining a university plaza"><figcaption>Ruhr University Bochum <span>Photograph by Julia Taubitz</span></figcaption></figure>
+      <div class="intro">
+        <p class="label">Architecture journal</p>
+        <h1 id="title">The space<br><em>between.</em></h1>
+        <p class="lede">A visual journal about the way buildings meet the people who move through them.</p>
+        <a class="button" href="#studies">Explore the studies <span aria-hidden="true">↓</span></a>
+      </div>
+    </section>
+    <section id="studies" class="studies" aria-labelledby="study-title">
+      <div class="study-heading">
+        <h2 id="study-title">Studies in space</h2>
+        <div class="filters" role="group" aria-label="Filter studies" hidden>
+          <button type="button" data-filter="all" aria-pressed="true">All</button>
+          <button type="button" data-filter="material" aria-pressed="false">Material</button>
+          <button type="button" data-filter="movement" aria-pressed="false">Movement</button>
+          <button type="button" data-filter="light" aria-pressed="false">Light</button>
+        </div>
+      </div>
+      <p class="visually-hidden" id="filter-status" role="status"></p>
+      <details data-topic="material">
+        <summary><span>Material</span><strong>The quiet weight of concrete</strong></summary>
+        <p>From a distance, a concrete façade reads as a single mass. Up close, formwork joints and the texture of the aggregate record the sequence in which it was made.</p>
+      </details>
+      <details data-topic="movement">
+        <summary><span>Movement</span><strong>Stairs as public ground</strong></summary>
+        <p>A broad flight of steps can make room for waiting, sitting and crossing paths. Intermediate landings give a climb a rhythm and a place to pause.</p>
+      </details>
+      <details data-topic="light">
+        <summary><span>Light</span><strong>Reading the edge of a shadow</strong></summary>
+        <p>Repeated columns give the sun a surface to draw on. Watch how the shadow spacing changes over a day and reveals the depth of the structure.</p>
+      </details>
+    </section>
+    <section class="about" id="about" aria-labelledby="about-title">
+      <h2 id="about-title">About Formline</h2><p>Formline brings together photographs and short observations on buildings, their details and their public spaces.</p>
+    </section>
+  </main>
+  <footer class="shell"><a class="logo" href="#top">Formline</a><nav aria-label="Footer"><a href="#top">Back to top ↑</a></nav></footer>
+</body>
+</html>

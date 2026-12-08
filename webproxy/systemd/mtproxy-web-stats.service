@@ -1,0 +1,26 @@
+[Unit]
+Description=Private MTProxy statistics dashboard
+After=network.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=mtproxy-web-stats
+StateDirectoryMode=0700
+LoadCredential=dashboard.key:/etc/mtproxy-web/dashboard.key
+ExecStart=/usr/bin/python3 /opt/mtproxy-web/bin/dashboard_server.py --config /etc/mtproxy-web/dashboard.json --assets /opt/mtproxy-web/stats --backend-env /etc/mtproxy-web/backend.env
+Restart=on-failure
+RestartSec=2s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
