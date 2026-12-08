@@ -122,6 +122,46 @@ class StartTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "different website"):
                     ctl.wait_for_https("proxy.example.com", 1)
 
+    def test_upgrade_with_new_theme_and_revert_on_failure(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            config = root / "config"
+            config.mkdir()
+            app = root / "app"
+            (app / "bin").mkdir(parents=True)
+            (app / "site").mkdir()
+            (app / "site/index.html").write_text("My old public site")
+            (app / "bin/tproxy-server").write_bytes(b"old")
+            (config / "client-secret").write_text("preserved")
+            (config / "backend.env").write_text("WEB_BACKEND_PORT=12398\nWEB_STATS_PORT=18888\nWEB_NAT_INFO=\n")
+            settings_path = config / "relay.json"
+            settings_path.write_text(json.dumps({
+                "public_hostname": "proxy.example.com", "listen": "127.0.0.1:18180",
+                "admin_listen": "127.0.0.1:18181", "public_dir": str(app / "site"),
+            }))
+            new_program = root / "relay"
+            new_program.write_bytes(b"new C")
+            with patch.object(ctl, "APP", app), patch.object(ctl, "CONFIG", config), \
+                 patch.object(ctl, "package_programs", return_value={"tproxy-server": new_program}), \
+                 patch.object(ctl, "relay_check_config"), patch.object(ctl, "systemctl"), \
+                 patch.object(ctl, "quiet_systemctl"), contextlib.redirect_stdout(io.StringIO()):
+                old_settings = settings_path.read_bytes()
+                with patch.object(ctl, "relay_ready", side_effect=RuntimeError("Failed to start")):
+                    with self.assertRaisesRegex(RuntimeError, "Failed to start"):
+                        ctl.upgrade(argparse.Namespace(stats_port=None, theme="privacy"))
+                    self.assertEqual((app / "bin/tproxy-server").read_bytes(), b"old")
+                    self.assertEqual(settings_path.read_bytes(), old_settings)
+                    self.assertEqual(list((app / "themes").iterdir()), [])
+                with patch.object(ctl, "relay_ready"):
+                    ctl.upgrade(argparse.Namespace(stats_port=None, theme="formline"))
+                site = Path(ctl.read_json(settings_path)["public_dir"])
+                self.assertIn("Formline", (site / "index.html").read_text())
+                self.assertTrue((site / "privacy/index.html").is_file())
+                self.assertFalse((site / "privacy/source").exists())
+                self.assertEqual((config / "client-secret").read_text(), "preserved")
+                self.assertEqual((app / "site/index.html").read_text(), "My old public site")
+                self.assertEqual((app / "bin/tproxy-server").read_bytes(), b"new C")
+
 
 if __name__ == "__main__":
     unittest.main()
