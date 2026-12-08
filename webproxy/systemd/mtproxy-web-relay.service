@@ -1,0 +1,28 @@
+[Unit]
+Description=Telegram WEB Proxy HTTPS relay
+After=mtproxy-web-backend.service
+Wants=mtproxy-web-backend.service
+
+[Service]
+Type=simple
+DynamicUser=yes
+LoadCredential=profiles.json:/etc/mtproxy-web/profiles.json
+LoadCredential=token.key:/etc/mtproxy-web/token.key
+ExecStart=/opt/mtproxy-web/bin/tproxy-server -config /etc/mtproxy-web/relay.json
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=25s
+LimitNOFILE=16384
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
