@@ -711,7 +711,7 @@ int unlock_job (JOB_REF_ARG (job)) {
         vkprintf (JOBS_DEBUG, "RESCHEDULED JOB %p, type %p, flags %08x, refcnt %d -> Queue %d\n", job, job->j_execute, job->j_flags, job->j_refcnt, req_class);
         vkprintf (JOBS_DEBUG, "sub=%p\n", JT->job_class->subclasses);
         mpq_push_w (JQ, PTR_MOVE (job), 0);
-        if (JQ == &MainJobQueue && main_thread_interrupt_status == 1 && __sync_fetch_and_add (&main_thread_interrupt_status, 1) == 1) {
+        if (JQ == &MainJobQueue && __sync_bool_compare_and_swap (&main_thread_interrupt_status, 1, 2)) {
           //pthread_kill (main_pthread_id, SIGRTMAX - 7);
           vkprintf (JOBS_DEBUG, "WAKING UP MAIN THREAD\n");
           wakeup_main_thread ();

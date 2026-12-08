@@ -617,6 +617,8 @@ void mtfront_prepare_stats (stats_buffer_t *sb) {
 	     "total_declared_targets\t%d\n"
 	     "total_inactive_targets\t%d\n"
 	     "total_connections\t%d\n"
+	     "total_active_outbound_connections\t%d\n"
+	     "total_ready_outbound_connections\t%d\n"
 	     "total_encrypted_connections\t%d\n"
 	     "total_allocated_connections\t%d\n"
 	     "total_allocated_outbound_connections\t%d\n"
@@ -678,6 +680,8 @@ void mtfront_prepare_stats (stats_buffer_t *sb) {
 	     SW(conn.active_targets),
 	     SW(conn.inactive_targets),
 	     S(conn.active_connections),
+	     S(conn.active_outbound_connections),
+	     S(conn.ready_outbound_connections),
 	     S(allocated_aes_crypto),
 	     S(conn.allocated_connections),
 	     S(conn.allocated_outbound_connections),
@@ -2483,7 +2487,7 @@ server_functions_t mtproto_front_functions = {
   .parse_option = f_parse_option,
   .prepare_parse_options = mtfront_prepare_parse_options,
   .parse_extra_args = mtfront_parse_extra_args,
-  .epoll_timeout = 1,
+  .epoll_timeout = 10,
   .FullVersionStr = FullVersionStr,
   .ShortVersionStr = "mtproxy",
   .parse_function = mtfront_parse_function,
