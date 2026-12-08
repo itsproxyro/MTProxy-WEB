@@ -1,25 +1,42 @@
-# Telegram WEB Proxy on Ubuntu
+# Telegram WEB Proxy
 
 This package adds a dedicated HTTPS hostname for Telegram's **WEB** proxy type. Caddy terminates HTTPS. The WEB relay forwards the inner MTProxy streams to a separate, loopback-only instance of the supplied MTProxy. Existing native MTProxy users can continue using their current links.
 
 ## Requirements
 
-- Ubuntu 22.04 or 24.04 on x86-64, with systemd. The native build was verified in Ubuntu 24.04.
-- An active Caddy instance with a Caddyfile and an accessible local admin API for reloads.
-- A dedicated DNS hostname pointing at that Caddy instance. Telegram's WEB proxy uses public HTTPS port 443. If native MTProxy already occupies port 443 on the same address, place the hostname on an address where Caddy owns port 443.
-- A public static website that you own, with an `index.html`, or an HTTP site listening on loopback.
-- Build-time outbound access to GitHub and Go. At runtime the native backend needs access to Telegram's upstream servers.
+- An x86-64 Ubuntu or Debian server with systemd, APT and Python 3.10 or later. Ubuntu 22.04/24.04 and Debian 12/13 meet these requirements.
+- A DNS-only A record for the WEB hostname pointing to the server's public IPv4. Any AAAA record must reach the same server over IPv6.
+- Inbound TCP ports 80 and 443 for Caddy and public HTTPS. The installer reports conflicts with existing listeners before installing Caddy. A native MTProxy started with `-H 443` needs a different port and updated native links, or use a separate server for WEB.
+- Build-time outbound access to APT, GitHub and Go, and runtime access to Telegram upstreams.
 
-## Build and install
+## Start with one command
 
-Run these commands from the extracted project root:
+From the project directory:
 
 ```bash
-sudo apt-get update
-sudo apt-get install -y build-essential libssl-dev zlib1g-dev ca-certificates curl python3
+sudo bash webproxy/start.sh webproxy.example.com
+```
 
-./webproxy/build.sh
-sudo ./webproxy/webproxyctl.py install \
+Caddy is installed through APT if needed. The command checks DNS, detects the NAT mapping, builds the programs, installs the services and selects one of three responsive public websites. It waits for the selected site to respond over trusted HTTPS before printing the Telegram links. The proxy secret is stored in the local service configuration. Open a link in a Telegram client that supports WEB.
+
+The selected design and client secret persist. Rerun the same command to start an existing deployment or retry after a DNS or certificate issue. To choose the template when installing, pass `--theme stillwater`, `--theme formline`, or `--theme signal-room`. All template assets are served locally. Photo credits are in [sites/README.md](sites/README.md).
+
+On hosts with a separate incoming and outgoing public address, set `--public-ip PUBLIC_IPV4` or specify the full mapping with `--nat-info LOCAL_IPV4:PUBLIC_IPV4`. Caddy obtains the certificate once DNS and inbound connectivity are ready. The default HTTPS wait is 90 seconds and can be extended with `--https-wait SECONDS`. The start command checks the A record at initial installation. DNS is managed at your DNS provider.
+
+To install Caddy and build the programs in advance:
+
+```bash
+sudo bash webproxy/install.sh
+```
+
+The standard Caddy service uses `/etc/caddy/Caddyfile` and the default local admin endpoint. Use the direct installer below for custom paths or an existing public site.
+
+## Use your own public site
+
+After preparing the server, supply a static website with an `index.html`:
+
+```bash
+sudo python3 webproxy/webproxyctl.py install \
   --domain webproxy.example.com \
   --site-dir /srv/webproxy-public
 ```
@@ -35,7 +52,7 @@ Replace the example hostname and site directory. Set `--site-upstream http://127
 | `--nat-info LOCAL_IPV4:PUBLIC_IPV4` | Provide the address mapping if the backend runs behind NAT. |
 | `--carrier https` | Set the carrier. Supported values include `https`, `https-lanes`, `websocket`, and `websocket-lanes`. |
 
-The build verifies its pinned relay source archive, runs its Go tests, and builds both programs. It uses an installed Go 1.20 or newer when available. Otherwise it downloads a pinned Go release and verifies its checksum. Set `TPROXY_GO=/path/to/go` to select a compiler.
+The relay is pinned as a Git submodule at `webproxy/tproxy-server`. Run `git submodule update --init` to check out its source. With a ZIP download or an uninitialized submodule, the build uses a checksum-verified archive of the same upstream revision. The build runs the upstream Go tests and builds both programs. It uses an installed Go 1.20 or newer, or downloads a pinned and checksum-verified Go release. Set `TPROXY_GO=/path/to/go` to select a compiler.
 
 The installer validates the Caddyfile with the added hostname before reloading it. It installs independent units for the relay and backend and a daily Telegram route refresh timer. If the Caddyfile references environment variables, run the installer with the same values that the active Caddy service uses. Keep any Caddy request-read timeout above the relay's 25-second long poll.
 
@@ -44,7 +61,8 @@ The installer validates the Caddyfile with the added hostname before reloading i
 Build the new package, then run:
 
 ```bash
-sudo ./webproxy/webproxyctl.py upgrade
+bash webproxy/build.sh
+sudo python3 webproxy/webproxyctl.py upgrade
 ```
 
 This preserves the existing hostname, secret, public site, configuration, and Caddyfile. The WEB services restart and clients reconnect. If validation or startup fails, the previous executables and backend configuration are restored. An existing native MTProxy service is independent of the upgrade.

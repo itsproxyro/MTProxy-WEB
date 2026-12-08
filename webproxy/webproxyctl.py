@@ -8,6 +8,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import secrets
 import shutil
@@ -35,6 +36,11 @@ TELEGRAM_FILES = {
 CARRIERS = ("https", "https-lanes", "websocket", "websocket-lanes")
 BINARIES = ("tproxy-server", "mtproto-proxy")
 SCRIPTS = ("run-backend.sh", "webproxyctl.py")
+SOURCE = Path(__file__).resolve().parent
+DEFAULT_CADDYFILE = Path("/etc/caddy/Caddyfile")
+THEMES = ("stillwater", "formline", "signal-room")
+BUILD_PACKAGES = ("build-essential", "libssl-dev", "zlib1g-dev", "ca-certificates", "curl", "iproute2")
+CADDY_APT = "https://dl.cloudsmith.io/public/caddy/stable"
 CADDY_IMPORT = f"import {CONFIG}/Caddyfile"
 HTTP = build_opener(ProxyHandler({}))
 
@@ -101,6 +107,22 @@ def valid_nat(value):
         raise argparse.ArgumentTypeError("NAT format is local-IPv4:public-IPv4.") from exc
 
 
+def valid_public_ipv4(value):
+    try:
+        address = ipaddress.IPv4Address(value)
+        if address.is_global and not address.is_multicast:
+            return address
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("Supply a public IPv4 address for this server.")
+
+
+def valid_wait(value):
+    if value.isascii() and value.isdecimal() and len(value) <= 3 and 1 <= int(value) <= 600:
+        return int(value)
+    raise argparse.ArgumentTypeError("HTTPS wait must be between 1 and 600 seconds.")
+
+
 def valid_upstream(value):
     try:
         url = urlsplit(value)
@@ -150,11 +172,18 @@ def write_backend_environment(settings):
 
 
 def package_programs():
-    source = Path(__file__).resolve().parent
-    programs = {name: source / "build" / name for name in BINARIES}
+    programs = {name: SOURCE / "build" / name for name in BINARIES}
     if any(not path.is_file() for path in programs.values()):
         raise ValueError("Build both programs with ./webproxy/build.sh first.")
-    return programs | {name: source / name for name in SCRIPTS}
+    return programs | {name: SOURCE / name for name in SCRIPTS}
+
+
+def unit_sources():
+    paths = {name: SOURCE / "systemd" / name for name in UNITS}
+    missing = [str(path) for path in paths.values() if not path.is_file()]
+    if missing:
+        raise ValueError("Project checkout is missing systemd files: " + ", ".join(missing))
+    return paths
 
 
 def copy_public_site(source, dest):
@@ -241,10 +270,10 @@ def relay_check_config():
 
 def relay_ready(timeout=20):
     config = read_json(CONFIG / "relay.json")
-    target = read_json(CONFIG / "profiles.json")["profiles"][0]["backend"]
-    backend_port = int(target.rsplit(":", 1)[1])
+    environment = backend_environment()
+    backend_port = int(environment["WEB_BACKEND_PORT"])
     address = f"http://{config['admin_listen']}/readyz"
-    stats_port = backend_environment().get("WEB_STATS_PORT")
+    stats_port = environment.get("WEB_STATS_PORT")
     deadline = time.monotonic() + timeout
     while True:
         try:
@@ -264,10 +293,13 @@ def relay_ready(timeout=20):
         time.sleep(0.25)
 
 
-def show_link():
+def show_link(include_https=False):
     domain = read_json(CONFIG / "relay.json")["public_hostname"]
     proxy_secret = (CONFIG / "client-secret").read_text().strip()
-    print("tg://webproxy?" + urlencode({"server": domain, "secret": proxy_secret}))
+    query = urlencode({"server": domain, "secret": proxy_secret})
+    print("tg://webproxy?" + query)
+    if include_https:
+        print("https://t.me/webproxy?" + query)
 
 
 def reload_caddy(caddy, path, admin):
@@ -277,8 +309,188 @@ def reload_caddy(caddy, path, admin):
     run(*command)
 
 
+def command_output(*command):
+    return subprocess.check_output(command, text=True).strip()
+
+
+def check_public_ports():
+    service = subprocess.run(("systemctl", "show", "caddy.service", "-p", "MainPID", "--value"),
+                             capture_output=True, text=True, check=False)
+    pid = service.stdout.strip()
+    listeners = command_output("ss", "-H", "-ltnp", "( sport = :80 or sport = :443 )")
+    for line in listeners.splitlines():
+        owners = set(re.findall(r"\bpid=(\d+)", line))
+        if pid and pid != "0" and owners == {pid}:
+            continue
+        raise ValueError(
+            f"Caddy needs TCP 80 and 443 on its public address. Existing listener: {line.strip()}. "
+            "If native MTProxy uses -H 443, move it to another port and update its links, "
+            "or deploy WEB on a separate server. The installer leaves existing listeners running."
+        )
+
+
+def apt(*arguments):
+    subprocess.run(("apt-get", *arguments), check=True, env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"})
+
+
+def missing_packages(packages):
+    missing = []
+    for package in packages:
+        status = subprocess.run(("dpkg-query", "-W", "-f=${db:Status-Status}", package),
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=False)
+        if status.returncode or status.stdout != "installed":
+            missing.append(package)
+    return missing
+
+
+def add_caddy_repository():
+    list_path = Path("/etc/apt/sources.list.d/caddy-stable.list")
+    key_path = Path("/usr/share/keyrings/caddy-stable-archive-keyring.gpg")
+    if list_path.exists():
+        raise ValueError(f"APT has no Caddy candidate. Check the existing source {list_path} and run apt-get update.")
+    apt("install", "-y", "gnupg", "debian-keyring", "debian-archive-keyring")
+    with tempfile.TemporaryDirectory(prefix="mtproxy-web-caddy-") as temporary:
+        key = Path(temporary) / "caddy.asc"
+        binary = key.with_suffix(".gpg")
+        run("curl", "-fsSL", "--retry", "2", "--max-time", "60", "--proto", "=https",
+            "--proto-redir", "=https", "-o", str(key), f"{CADDY_APT}/gpg.key")
+        run("gpg", "--batch", "--dearmor", "--output", str(binary), str(key))
+        if key_path.exists() and key_path.read_bytes() != binary.read_bytes():
+            raise ValueError(f"Check the existing Caddy signing key at {key_path}.")
+        if not key_path.exists():
+            atomic_write(key_path, binary.read_bytes())
+    atomic_write(list_path, f"deb [signed-by={key_path}] {CADDY_APT}/deb/debian any-version main\n")
+    apt("update")
+
+
+def prepare(_args):
+    unit_sources()
+    if platform.machine() != "x86_64" or not Path("/run/systemd/system").is_dir() or not shutil.which("apt-get"):
+        raise ValueError("Run on an x86-64 Ubuntu or Debian server with systemd and APT.")
+    if shutil.which("ss"):
+        check_public_ports()
+    dependencies = missing_packages(BUILD_PACKAGES)
+    need_caddy = not shutil.which("caddy")
+    if dependencies or need_caddy:
+        apt("update")
+    if dependencies:
+        apt("install", "-y", *dependencies)
+    check_public_ports()
+    if need_caddy:
+        candidate = subprocess.run(("apt-cache", "show", "caddy"), capture_output=True, text=True, check=False)
+        if not re.search(r"(?m)^Version: ", candidate.stdout):
+            add_caddy_repository()
+        apt("install", "-y", "caddy")
+    caddy = shutil.which("caddy")
+    if not caddy or not DEFAULT_CADDYFILE.is_file():
+        raise ValueError(f"The standard Caddy service requires a Caddy executable and {DEFAULT_CADDYFILE}.")
+    run(caddy, "validate", "--config", str(DEFAULT_CADDYFILE), "--adapter", "caddyfile")
+    check_public_ports()
+    systemctl("start", "caddy.service")
+    run("bash", str(SOURCE / "build.sh"), "--if-needed")
+
+
+def resolve_nat(args):
+    try:
+        records = {ipaddress.IPv4Address(item[4][0]) for item in
+                   socket.getaddrinfo(args.domain, 443, socket.AF_INET, socket.SOCK_STREAM)}
+    except socket.gaierror as exc:
+        raise ValueError(f"Create a DNS A record for {args.domain} pointing to this server and retry.") from exc
+    if args.nat_info:
+        try:
+            public = valid_public_ipv4(args.nat_info.split(":")[1])
+        except argparse.ArgumentTypeError as exc:
+            raise ValueError(str(exc)) from exc
+        mapping = args.nat_info
+    else:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect(("1.1.1.1", 53))
+            local = ipaddress.IPv4Address(probe.getsockname()[0])
+        public = args.public_ip or local
+        if not args.public_ip and not local.is_global:
+            try:
+                with HTTP.open("https://api.ipify.org", timeout=6) as response:
+                    public = valid_public_ipv4(response.read(64).decode("ascii").strip())
+            except (OSError, UnicodeError, argparse.ArgumentTypeError) as exc:
+                raise ValueError("Could not detect the public IPv4. Supply --public-ip PUBLIC_IPV4.") from exc
+        mapping = f"{local}:{public}" if local != public else None
+    if records != {public}:
+        addresses = ", ".join(str(address) for address in sorted(records))
+        raise ValueError(f"DNS A for {args.domain} resolves to {addresses or 'no IPv4 address'}. "
+                         f"It must point directly to {public}. Use --public-ip if the origin differs from the detected IP.")
+    print(f"DNS A verified: {args.domain} -> {public}", flush=True)
+    return mapping
+
+
+def serve_existing(args):
+    settings = read_json(CONFIG / "relay.json")
+    if settings["public_hostname"] != args.domain:
+        raise ValueError(f"WEB Proxy is installed for {settings['public_hostname']}. Use that hostname on this server.")
+    if args.theme:
+        current = APP / "site/index.html"
+        requested = SOURCE / "sites" / args.theme / "index.html"
+        if not current.is_file() or current.read_bytes() != requested.read_bytes():
+            raise ValueError("--theme selects the website on first installation. This installation already has a site.")
+    if args.carrier and args.carrier != read_json(CONFIG / "profiles.json")["profiles"][0]["carrier_mode"]:
+        raise ValueError("Use webproxyctl.py carrier MODE to change the carrier on an existing installation.")
+    if (args.nat_info or args.public_ip) and (resolve_nat(args) or "") != backend_environment().get("WEB_NAT_INFO", ""):
+        raise ValueError("The supplied IP mapping differs from the active WEB backend configuration.")
+    check_public_ports()
+    systemctl("start", "caddy.service", BACKEND, RELAY, TIMER)
+    relay_ready()
+
+
+def wait_for_https(domain, timeout):
+    index = APP / "site/index.html"
+    expected = index.read_bytes() if index.is_file() and read_json(CONFIG / "relay.json").get("public_dir") else None
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = max(0.1, deadline - time.monotonic())
+        try:
+            with HTTP.open(f"https://{domain}/", timeout=min(remaining, 6)) as response:
+                result = urlsplit(response.geturl())
+                if result.scheme != "https" or result.hostname != domain or response.status != 200:
+                    raise ValueError(f"unexpected website response at {response.geturl()}")
+                if expected is not None and response.read(len(expected) + 1) != expected:
+                    raise ValueError("HTTPS reached a different website than the installed template")
+                return
+        except (OSError, ValueError) as error:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError(f"Local WEB services are up, but HTTPS on {domain} is not ready ({error}). "
+                                   "Check DNS, inbound TCP 80/443 and `journalctl -u caddy -n 40`, then rerun start.") from error
+            time.sleep(min(2, remaining))
+
+
+def start(args):
+    if (CONFIG / "relay.json").is_file():
+        serve_existing(args)
+    else:
+        if any(path.exists() or path.is_symlink() for path in (CONFIG, APP, *(UNIT_DIR / unit for unit in UNITS))):
+            raise ValueError("An incomplete WEB installation exists under /etc, /opt or /etc/systemd/system. Inspect it before retrying.")
+        if shutil.which("ss"):
+            check_public_ports()
+        mapping = resolve_nat(args)
+        theme = args.theme or secrets.choice(THEMES)
+        website = SOURCE / "sites" / theme
+        if not (website / "index.html").is_file():
+            raise ValueError(f"The checkout is missing the bundled template at {website}.")
+        prepare(args)
+        install(argparse.Namespace(domain=args.domain, site_dir=website, site_upstream=None,
+                                   caddyfile=DEFAULT_CADDYFILE, caddy_admin=None,
+                                   ports=(18180, 18181, 12398), stats_port=None,
+                                   nat_info=mapping, carrier=args.carrier or "https", quiet=True))
+        print(f"Public site: {theme}", flush=True)
+    print(f"Waiting for https://{args.domain}/", flush=True)
+    wait_for_https(args.domain, args.https_wait)
+    print(f"WEB Proxy is ready at https://{args.domain}/")
+    show_link(include_https=True)
+
+
 def install(args):
-    source = Path(__file__).resolve().parent
+    units = unit_sources()
+    if args.site_dir and not (args.site_dir / "index.html").is_file():
+        raise ValueError(f"Create {args.site_dir / 'index.html'} or use the bundled site with start.")
     caddy = shutil.which("caddy")
     if not caddy:
         raise ValueError("Install Caddy or add its executable to the command path.")
@@ -334,13 +546,13 @@ def install(args):
         atomic_write(CONFIG / "client-secret", proxy_secret + "\n", 0o400)
         atomic_write(CONFIG / "token.key", secrets.token_bytes(32), 0o400)
         write_backend_environment({
-            "WEB_BACKEND_PORT": backend_port, "WEB_STATS_PORT": stats_port, "WEB_NAT_INFO": args.nat_info,
+            "WEB_BACKEND_PORT": backend_port, "WEB_STATS_PORT": stats_port, "WEB_NAT_INFO": args.nat_info or "",
         })
         write_telegram_config(telegram_data)
         atomic_write(CONFIG / "Caddyfile", caddy_site(args.domain, relay_port))
         atomic_write(CONFIG / "Caddyfile.before", original, 0o600)
         for unit in unit_paths:
-            atomic_write(unit, (source / "systemd" / unit.name).read_bytes())
+            atomic_write(unit, units[unit.name].read_bytes())
         relay_check_config()
 
         fd, candidate = tempfile.mkstemp(prefix=".mtproxy-web-validate-", dir=live_caddyfile.parent)
@@ -381,9 +593,10 @@ def install(args):
         quiet_systemctl("daemon-reload")
         raise
 
-    print(f"WEB Proxy installed for {args.domain}. Caddy may still be obtaining its certificate.")
-    print(f"MTProxy stats: http://127.0.0.1:{stats_port}/stats")
-    show_link()
+    if not getattr(args, "quiet", False):
+        print(f"WEB Proxy installed for {args.domain}. Caddy may still be obtaining its certificate.")
+        print(f"MTProxy stats: http://127.0.0.1:{stats_port}/stats")
+        show_link()
 
 
 def upgrade(args):
@@ -473,14 +686,24 @@ def main():
     site = install_parser.add_mutually_exclusive_group(required=True)
     site.add_argument("--site-dir", type=Path)
     site.add_argument("--site-upstream", type=valid_upstream)
-    install_parser.add_argument("--caddyfile", type=Path, default=Path("/etc/caddy/Caddyfile"))
+    install_parser.add_argument("--caddyfile", type=Path, default=DEFAULT_CADDYFILE)
     install_parser.add_argument("--caddy-admin")
     install_parser.add_argument("--ports", nargs=3, type=valid_port, metavar=("RELAY", "ADMIN", "BACKEND"),
                                 default=(18180, 18181, 12398))
     install_parser.add_argument("--stats-port", type=valid_port)
-    install_parser.add_argument("--nat-info", type=valid_nat, default="")
+    install_parser.add_argument("--nat-info", type=valid_nat)
     install_parser.add_argument("--carrier", choices=CARRIERS, default="https")
     install_parser.set_defaults(handler=install)
+    sub.add_parser("prepare", help="install Caddy and build the WEB components").set_defaults(handler=prepare)
+    start_parser = sub.add_parser("start", help="install or start WEB and wait for public HTTPS")
+    start_parser.add_argument("domain", type=valid_hostname)
+    start_parser.add_argument("--theme", choices=THEMES, help="select a bundled theme on first installation")
+    mapping = start_parser.add_mutually_exclusive_group()
+    mapping.add_argument("--public-ip", type=valid_public_ipv4)
+    mapping.add_argument("--nat-info", type=valid_nat)
+    start_parser.add_argument("--carrier", choices=CARRIERS)
+    start_parser.add_argument("--https-wait", type=valid_wait, default=90, metavar="SECONDS")
+    start_parser.set_defaults(handler=start)
     upgrade_parser = sub.add_parser("upgrade")
     upgrade_parser.add_argument("--stats-port", type=valid_port)
     upgrade_parser.set_defaults(handler=upgrade)
