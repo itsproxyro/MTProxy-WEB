@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="robots" content="noindex, nofollow">
+  <title>آمار MTProxy</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="dashboard.css">
+  <script src="dashboard.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#services">رفتن به وضعیت سرویس‌ها</a>
+  <div class="shell">
+    <header class="masthead">
+      <div class="brand"><span class="brand-mark" aria-hidden="true"></span><span>MTProxy</span></div>
+      <a href="#raw-stats">خروجی کامل</a>
+    </header>
+    <main>
+      <div class="page-heading">
+        <div><h1>وضعیت پروکسی</h1><p>اتصال‌ها، مصرف منابع و آمار خام سرویس‌های این سرور</p></div>
+        <div class="refresh">
+          <button type="button" class="button" id="refresh"><span aria-hidden="true">↻</span> به‌روزرسانی</button>
+          <p id="last-sample" role="status">در حال دریافت آمار…</p>
+        </div>
+      </div>
+      <section id="services" aria-label="وضعیت سرویس‌ها">
+        <div class="service-grid" id="service-grid"></div>
+        <template id="service-card">
+          <article class="card">
+            <div class="card-title"><div><h2></h2><p class="source-caption"></p></div><span class="badge"></span></div>
+            <p class="service-message" hidden></p>
+            <div class="summary">
+              <dl class="metrics"></dl>
+              <div class="breakdown">
+                <h3>تفکیک اتصال‌های فعال</h3>
+                <div class="bar" aria-hidden="true"><span></span><span></span></div>
+                <div class="legend"><span class="inbound"></span><span class="outbound"></span></div>
+              </div>
+              <dl class="traffic"></dl>
+            </div>
+          </article>
+        </template>
+        <article class="card relay" id="relay">
+          <div class="card-title"><div><h2>رلهٔ WEB</h2><p class="source-caption">نشست‌ها و استریم‌های انتقال داده</p></div><span class="badge">در حال بررسی</span></div>
+          <dl class="relay-metrics"></dl>
+        </article>
+      </section>
+      <section class="card raw" id="raw-stats" aria-labelledby="raw-title">
+        <div class="card-title">
+          <div><h2 id="raw-title">خروجی کامل آمار</h2><p class="source-caption">متن اصلی هر سرویس، به همان ترتیبی که گزارش می‌شود</p></div>
+        </div>
+        <div class="raw-toolbar">
+          <fieldset id="sources"><legend class="sr-only">انتخاب سرویس</legend>
+            <label><input type="radio" name="source" value="web" checked><span>بک‌اند WEB</span></label>
+            <label><input type="radio" name="source" value="native"><span>پروکسی عادی</span></label>
+            <label><input type="radio" name="source" value="relay"><span>رلهٔ WEB</span></label>
+          </fieldset>
+          <label class="sr-only" for="search">جست‌وجو در آمار</label>
+          <input type="search" dir="auto" id="search" placeholder="جست‌وجوی شاخص…">
+          <button class="button" type="button" id="copy" disabled>کپی خروجی</button>
+          <button class="button" type="button" id="download" disabled>دانلود TXT</button>
+        </div>
+        <pre dir="ltr" id="raw-output" tabindex="0" aria-label="متن آمار"></pre>
+        <p id="copy-status" role="status"></p>
+      </section>
+    </main>
+    <footer><span>MTProxy</span><a href="#">بازگشت به بالا ↑</a></footer>
+  </div>
+</body>
+</html>
