@@ -5,7 +5,7 @@ Simple MTProto proxy. For the optional Telegram WEB proxy, run this from the pro
 sudo bash webproxy/start.sh webproxy.example.com
 ```
 
-This installs Caddy and the WEB components, chooses a public site template, and prints Telegram links after HTTPS is ready. See the [WEB Proxy guide](webproxy/README.md) for ports, DNS, and upgrades.
+This installs Caddy, builds the native proxy and WEB relay from the included C source, chooses a public website, and prints the Telegram links after HTTPS is ready. See the [WEB Proxy guide](webproxy/README.md) for the private statistics dashboard, DNS, and upgrades.
 
 ## Building
 Install dependencies, you would need common set of tools for building from source, and development packages for `openssl` and `zlib`.
