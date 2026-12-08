@@ -403,7 +403,7 @@ int precise_cron_job_run (job_t job, int op, struct job_thread *JT) /* {{{ */ {
   }
 
   do_precise_cron ();
-  job_timer_insert (job, precise_now + 0.001 * (1 + drand48_j ()));
+  job_timer_insert (job, precise_now + 0.010 + 0.001 * drand48_j ());
   return 0;
 }
 /* }}} */ 
@@ -457,7 +457,7 @@ void default_engine_server_start (void) /* {{{ */ {
   int i;
   vkprintf (0, "main loop\n");
   for (i = 0; ; i++) {
-    epoll_work (engine_check_multithread_enabled () ? E->epoll_wait_timeout : 1);
+    epoll_work (E->epoll_wait_timeout);
     if (interrupt_signal_raised ()) {
       if (F->on_waiting_exit) {
         while (1) {
@@ -475,8 +475,6 @@ void default_engine_server_start (void) /* {{{ */ {
       }
       break;
     }
-    
-    run_pending_main_jobs ();
   }
   sleep (120);
   kprintf ("Did not exit after 120 seconds\n");

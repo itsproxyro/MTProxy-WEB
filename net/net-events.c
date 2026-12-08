@@ -365,13 +365,11 @@ int epoll_sleep_ns = 0;
 int epoll_fetch_events (int timeout) {
   epoll_calls ++;
   int fd, i;
-  main_thread_interrupt_status = 1;
-  struct timespec ts;
-  ts.tv_sec = 0;
-  ts.tv_nsec = epoll_sleep_ns;
-  nanosleep (&ts, NULL);
+  if (epoll_sleep_ns > 0) {
+    struct timespec ts = { .tv_nsec = epoll_sleep_ns };
+    nanosleep (&ts, NULL);
+  }
   int res = epoll_wait (epoll_fd, new_ev_list, MAX_EVENTS, timeout);
-  main_thread_interrupt_status = 0;
   if (res < 0 && errno == EINTR) {
     epoll_intr ++;
     res = 0;
@@ -395,23 +393,29 @@ int epoll_fetch_events (int timeout) {
 }
 
 void jobs_check_all_timers (void);
+int run_pending_main_jobs (void);
+
 int epoll_work (int timeout) {
-  int timeout2 = 10000;
-  if (1) {
-    now = time (0);
-    get_utime_monotonic ();
-    do {
-      epoll_runqueue ();
-      timeout2 = epoll_run_timers ();
-    } while ((timeout2 <= 0 || ev_heap_size) && !term_signal_received ());
-  }
+  // Arm the wakeup pipe before draining the queue so new jobs cannot miss the wait.
+  __atomic_store_n (&main_thread_interrupt_status, 1, __ATOMIC_SEQ_CST);
+  run_pending_main_jobs ();
+
+  int timer_timeout;
+  now = time (0);
+  get_utime_monotonic ();
+  do {
+    epoll_runqueue ();
+    timer_timeout = epoll_run_timers ();
+  } while ((timer_timeout <= 0 || ev_heap_size) && !term_signal_received ());
   if (term_signal_received ()) {
+    __atomic_store_n (&main_thread_interrupt_status, 0, __ATOMIC_SEQ_CST);
     return 0;
   }
 
   double epoll_wait_start = get_utime_monotonic ();
 
-  epoll_fetch_events (1);
+  epoll_fetch_events (timer_timeout < timeout ? timer_timeout : timeout);
+  __atomic_store_n (&main_thread_interrupt_status, 0, __ATOMIC_SEQ_CST);
 
   last_epoll_wait_at = get_utime_monotonic ();
   double epoll_wait_time = last_epoll_wait_at - epoll_wait_start;
