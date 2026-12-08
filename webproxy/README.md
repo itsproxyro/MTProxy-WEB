@@ -51,6 +51,7 @@ Replace the example hostname and site directory. Set `--site-upstream http://127
 | `--stats-port 8888` | Request an exact loopback stats port. Automatic selection tries 8888, then 18888. |
 | `--nat-info LOCAL_IPV4:PUBLIC_IPV4` | Provide the address mapping if the backend runs behind NAT. |
 | `--carrier https` | Set the carrier. Supported values include `https`, `https-lanes`, `websocket`, and `websocket-lanes`. |
+| `--proxy-tag TAG` | Load the 32-character hexadecimal sponsor tag issued by `@MTProxybot`. |
 
 `webproxy/relay` contains the C implementation of the Telegram WEB relay and the bridge script embedded in its binary. `webproxy/build.sh` compiles both programs from the checkout using the C toolchain and system OpenSSL. Run `python3 -m unittest discover -s webproxy/tests` after building to exercise the installation logic and relay protocol. See [relay/README.md](relay/README.md) for details.
 
@@ -68,6 +69,17 @@ sudo python3 webproxy/webproxyctl.py upgrade
 This preserves the existing hostname, secret, public site, configuration, and Caddyfile. The WEB services restart and clients reconnect. The upgrade also refreshes an existing private dashboard. If validation or startup fails, the previous files are restored. An existing native MTProxy service uses its own binary and launch arguments.
 
 Add `--theme privacy` to the upgrade command to replace the public site with the English-language privacy center. `--theme stillwater`, `--theme formline`, and `--theme signal-room` select the redesigned editorial sites. Template changes keep the hostname and the client secret.
+
+## Configure a sponsor tag
+
+Use the 32-character hexadecimal tag issued by `@MTProxybot` for the sponsored channel. From the project directory, use the same command for a new or existing deployment:
+
+```bash
+sudo bash webproxy/start.sh webproxy.example.com -P YOUR_BOT_TAG
+python3 webproxy/webproxyctl.py check
+```
+
+The tag is stored as `WEB_PROXY_TAG` in `/etc/mtproxy-web/backend.env` and passed to the WEB MTProxy backend with `-P`. On an existing installation, the command updates the backend launcher if needed and restarts the WEB backend with the supplied tag. The client secret and WEB links stay the same. Later starts and upgrades preserve the tag by default. To clear it, run `upgrade --clear-proxy-tag`. Use a WEB-capable Telegram client to verify the sponsored channel itself.
 
 ## Connect and check statistics
 

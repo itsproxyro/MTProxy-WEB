@@ -139,6 +139,12 @@ def valid_wait(value):
     raise argparse.ArgumentTypeError("HTTPS wait must be between 1 and 600 seconds.")
 
 
+def valid_proxy_tag(value):
+    if re.fullmatch(r"[0-9a-fA-F]{32}", value):
+        return value.lower()
+    raise argparse.ArgumentTypeError("The @MTProxybot tag must contain exactly 32 hexadecimal characters.")
+
+
 def valid_upstream(value):
     try:
         url = urlsplit(value)
@@ -183,8 +189,8 @@ def backend_environment():
     return dict(line.split("=", 1) for line in (CONFIG / "backend.env").read_text().splitlines() if "=" in line)
 
 
-def write_backend_environment(settings):
-    atomic_write(CONFIG / "backend.env", "".join(f"{key}={value}\n" for key, value in settings.items()))
+def write_backend_environment(settings, mode=0o644):
+    atomic_write(CONFIG / "backend.env", "".join(f"{key}={value}\n" for key, value in settings.items()), mode)
 
 
 def package_programs():
@@ -294,6 +300,7 @@ def relay_ready(timeout=20):
     backend_port = int(environment["WEB_BACKEND_PORT"])
     address = f"http://{config['admin_listen']}/readyz"
     stats_port = environment.get("WEB_STATS_PORT")
+    proxy_tag = environment.get("WEB_PROXY_TAG")
     deadline = time.monotonic() + timeout
     while True:
         try:
@@ -303,7 +310,11 @@ def relay_ready(timeout=20):
                 ready = response.status == 200
             if ready and stats_port:
                 with HTTP.open(f"http://127.0.0.1:{stats_port}/stats", timeout=1) as response:
-                    ready = response.status == 200 and b"\ntotal_connections\t" in response.read(65536)
+                    report = response.read(65536)
+                    ready = response.status == 200 and b"\ntotal_connections\t" in report
+                    if ready and proxy_tag is not None:
+                        expected = b"proxy_tag_set\t1" if proxy_tag else b"proxy_tag_set\t0"
+                        ready = expected in report.splitlines()
             if ready:
                 return
         except OSError:
@@ -622,6 +633,41 @@ def resolve_nat(args):
     return mapping
 
 
+def start_with_proxy_tag(tag):
+    env_path = CONFIG / "backend.env"
+    previous_env = env_path.read_bytes()
+    env_mode = stat.S_IMODE(env_path.stat().st_mode)
+    environment = backend_environment()
+    env_changed = environment.get("WEB_PROXY_TAG") != tag
+    environment["WEB_PROXY_TAG"] = tag
+
+    launcher = APP / "bin/run-backend.sh"
+    previous_launcher = launcher.read_bytes()
+    launcher_mode = stat.S_IMODE(launcher.stat().st_mode)
+    source_launcher = (SOURCE / "run-backend.sh").read_bytes()
+    launcher_changed = previous_launcher != source_launcher
+
+    was_running = subprocess.run(("systemctl", "is-active", "--quiet", BACKEND), check=False).returncode == 0
+    restarting = False
+    try:
+        if launcher_changed:
+            atomic_write(launcher, source_launcher, launcher_mode)
+        if env_changed:
+            write_backend_environment(environment, env_mode)
+        restarting = True
+        systemctl("restart", BACKEND)
+        systemctl("start", "caddy.service", RELAY, TIMER)
+        relay_ready()
+    except BaseException:
+        if launcher_changed:
+            atomic_write(launcher, previous_launcher, launcher_mode)
+        if env_changed:
+            atomic_write(env_path, previous_env, env_mode)
+        if restarting:
+            quiet_systemctl("restart" if was_running else "stop", BACKEND)
+        raise
+
+
 def serve_existing(args):
     settings = read_json(CONFIG / "relay.json")
     if settings["public_hostname"] != args.domain:
@@ -636,8 +682,11 @@ def serve_existing(args):
     if (args.nat_info or args.public_ip) and (resolve_nat(args) or "") != backend_environment().get("WEB_NAT_INFO", ""):
         raise ValueError("The supplied IP mapping differs from the active WEB backend configuration.")
     check_public_ports()
-    systemctl("start", "caddy.service", BACKEND, RELAY, TIMER)
-    relay_ready()
+    if args.proxy_tag:
+        start_with_proxy_tag(args.proxy_tag)
+    else:
+        systemctl("start", "caddy.service", BACKEND, RELAY, TIMER)
+        relay_ready()
 
 
 def wait_for_https(domain, timeout):
@@ -679,7 +728,8 @@ def start(args):
         install(argparse.Namespace(domain=args.domain, site_dir=website, site_upstream=None,
                                    caddyfile=DEFAULT_CADDYFILE, caddy_admin=None,
                                    ports=(18180, 18181, 12398), stats_port=None,
-                                   nat_info=mapping, carrier=args.carrier or "https", quiet=True))
+                                   nat_info=mapping, carrier=args.carrier or "https",
+                                   proxy_tag=args.proxy_tag, quiet=True))
         status_line("SITE", f"Published {theme}", "ready")
     status_line("TLS", f"Waiting for https://{args.domain}/", "wait")
     wait_for_https(args.domain, args.https_wait)
@@ -750,6 +800,7 @@ def install(args):
         atomic_write(CONFIG / "token.key", secrets.token_bytes(32), 0o400)
         write_backend_environment({
             "WEB_BACKEND_PORT": backend_port, "WEB_STATS_PORT": stats_port, "WEB_NAT_INFO": args.nat_info or "",
+            "WEB_PROXY_TAG": args.proxy_tag or "",
         })
         write_telegram_config(telegram_data)
         atomic_write(CONFIG / "Caddyfile", caddy_site(args.domain, relay_port))
@@ -838,6 +889,8 @@ def upgrade(args):
         for path, data in dashboard.items():
             atomic_write(path, data)
         env["WEB_STATS_PORT"] = stats_port
+        if args.proxy_tag is not None:
+            env["WEB_PROXY_TAG"] = args.proxy_tag
         write_backend_environment(env)
         relay_check_config()
         restarting = True
@@ -873,8 +926,11 @@ def check(args):
     relay_ready()
     settings = read_json(CONFIG / "relay.json")
     status_line("WEB", "Relay and backend are ready", "ready")
-    if backend_environment().get("WEB_STATS_PORT"):
+    environment = backend_environment()
+    if environment.get("WEB_STATS_PORT"):
         status_line("STATS", "WEB backend statistics responded", "ready")
+        if environment.get("WEB_PROXY_TAG"):
+            status_line("SPONSOR", "WEB backend loaded the proxy tag", "ready")
     if args.public:
         with HTTP.open("https://" + settings["public_hostname"] + "/", timeout=10) as response:
             status_line("HTTPS", f"{settings['public_hostname']} · HTTP {response.status}", "ready")
@@ -933,6 +989,7 @@ def main():
     install_parser.add_argument("--stats-port", type=valid_port)
     install_parser.add_argument("--nat-info", type=valid_nat)
     install_parser.add_argument("--carrier", choices=CARRIERS, default="https")
+    install_parser.add_argument("--proxy-tag", type=valid_proxy_tag, metavar="TAG", help="set the tag issued by @MTProxybot")
     install_parser.set_defaults(handler=install)
     sub.add_parser("prepare", help="install Caddy and build the WEB components").set_defaults(handler=prepare)
     start_parser = sub.add_parser("start", help="install or start WEB and wait for public HTTPS")
@@ -942,11 +999,17 @@ def main():
     mapping.add_argument("--public-ip", type=valid_public_ipv4)
     mapping.add_argument("--nat-info", type=valid_nat)
     start_parser.add_argument("--carrier", choices=CARRIERS)
+    start_parser.add_argument("-P", "--proxy-tag", type=valid_proxy_tag, metavar="TAG",
+                              help="load the tag issued by @MTProxybot on the WEB backend")
     start_parser.add_argument("--https-wait", type=valid_wait, default=90, metavar="SECONDS")
     start_parser.set_defaults(handler=start)
     upgrade_parser = sub.add_parser("upgrade")
     upgrade_parser.add_argument("--stats-port", type=valid_port)
     upgrade_parser.add_argument("--theme", choices=THEMES, help="replace the public site with a bundled theme")
+    sponsor_tag = upgrade_parser.add_mutually_exclusive_group()
+    sponsor_tag.add_argument("--proxy-tag", type=valid_proxy_tag, metavar="TAG", help="set the tag issued by @MTProxybot")
+    sponsor_tag.add_argument("--clear-proxy-tag", dest="proxy_tag", action="store_const", const="",
+                             help="remove the WEB proxy tag")
     upgrade_parser.set_defaults(handler=upgrade)
     check_parser = sub.add_parser("check")
     check_parser.add_argument("--public", action="store_true")

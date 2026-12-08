@@ -17,18 +17,56 @@ import webproxyctl as ctl
 
 def args(**changes):
     values = dict(domain="proxy.example.com", public_ip=None, nat_info=None, theme=None,
-                  carrier=None, https_wait=1)
+                  carrier=None, https_wait=1, proxy_tag=None)
     return argparse.Namespace(**(values | changes))
 
 
 class StartTests(unittest.TestCase):
     def test_manual_install_allows_omitted_nat(self):
-        argv = ["webproxyctl.py", "install", "--domain", "proxy.example.com", "--site-dir", "/srv/site"]
+        argv = ["webproxyctl.py", "install", "--domain", "proxy.example.com", "--site-dir", "/srv/site",
+                "--proxy-tag", "A1" * 16]
         with patch.object(sys, "argv", argv), patch.object(ctl.os, "geteuid", return_value=0), \
              patch.object(ctl.os, "umask"), patch.object(ctl.fcntl, "flock"), \
              patch.object(ctl, "open", create=True, return_value=io.StringIO()), patch.object(ctl, "install") as install:
             ctl.main()
         self.assertIsNone(install.call_args.args[0].nat_info)
+        self.assertEqual(install.call_args.args[0].proxy_tag, "a1" * 16)
+
+    def test_proxy_tag_accepts_only_32_hexadecimal_characters(self):
+        for value in ("", "a" * 31, "a" * 33, "g" * 32, "/channel", "a" * 32 + "\n"):
+            with self.subTest(value=value), self.assertRaises(argparse.ArgumentTypeError):
+                ctl.valid_proxy_tag(value)
+
+    def test_start_accepts_the_short_proxy_tag_option(self):
+        argv = ["webproxyctl.py", "start", "proxy.example.com", "-P", "B2" * 16]
+        with patch.object(sys, "argv", argv), patch.object(ctl.os, "geteuid", return_value=0), \
+             patch.object(ctl.os, "umask"), patch.object(ctl.fcntl, "flock"), \
+             patch.object(ctl, "open", create=True, return_value=io.StringIO()), patch.object(ctl, "start") as start:
+            ctl.main()
+        self.assertEqual(start.call_args.args[0].proxy_tag, "b2" * 16)
+
+    def test_relay_readiness_checks_the_running_backend_tag_state(self):
+        with tempfile.TemporaryDirectory() as work:
+            config = Path(work)
+            (config / "relay.json").write_text(json.dumps({"admin_listen": "127.0.0.1:18181"}))
+            env = {"WEB_BACKEND_PORT": 12398, "WEB_STATS_PORT": 18888, "WEB_PROXY_TAG": "a" * 32}
+
+            class Response(io.BytesIO):
+                status = 200
+
+            with patch.object(ctl, "CONFIG", config), patch.object(ctl.socket, "create_connection"), \
+                 patch.object(ctl.HTTP, "open") as http:
+                for configured, loaded, ready in ((env["WEB_PROXY_TAG"], 0, False),
+                                                  (env["WEB_PROXY_TAG"], 1, True),
+                                                  ("", 1, False), ("", 0, True)):
+                    ctl.write_backend_environment(env | {"WEB_PROXY_TAG": configured})
+                    report = f"pid\t21\ntotal_connections\t0\nproxy_tag_set\t{loaded}\n".encode()
+                    http.side_effect = [Response(b""), Response(report)]
+                    if ready:
+                        ctl.relay_ready(timeout=0)
+                    else:
+                        with self.assertRaises(RuntimeError):
+                            ctl.relay_ready(timeout=0)
 
     def test_nat_detection_uses_route_source_and_explicit_public_ip(self):
         public = ipaddress.IPv4Address("8.8.4.4")
@@ -82,10 +120,11 @@ class StartTests(unittest.TestCase):
                  patch.object(ctl, "wait_for_https", side_effect=lambda *_: events.append("https")), \
                  patch.object(ctl, "show_link", side_effect=lambda **_: events.append("link")), \
                  contextlib.redirect_stdout(io.StringIO()):
-                ctl.start(args())
+                ctl.start(args(proxy_tag="a" * 32))
         choice.assert_called_once_with(("stillwater", "formline", "signal-room", "privacy"))
         self.assertEqual(install.call_args.args[0].site_dir.name, "privacy")
         self.assertIsNone(install.call_args.args[0].nat_info)
+        self.assertEqual(install.call_args.args[0].proxy_tag, "a" * 32)
         self.assertEqual(events, ["https", "link"])
 
     def test_existing_start_skips_install_and_keeps_secret(self):
@@ -104,6 +143,48 @@ class StartTests(unittest.TestCase):
             systemctl.assert_called_once_with("start", "caddy.service", ctl.BACKEND, ctl.RELAY, ctl.TIMER)
             self.assertEqual(secret.read_text(), "test-secret")
             self.assertIn("tg://webproxy?server=proxy.example.com&secret=test-secret", output.getvalue())
+
+    def test_existing_start_applies_the_tag_with_only_a_backend_restart(self):
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work)
+            (folder / "relay.json").write_text(json.dumps({"public_hostname": "proxy.example.com"}))
+            secret = folder / "client-secret"
+            secret.write_text("test-secret")
+            env = folder / "backend.env"
+            env.write_text("WEB_BACKEND_PORT=12398\nWEB_STATS_PORT=18888\n")
+            launcher = folder / "bin/run-backend.sh"
+            launcher.parent.mkdir()
+            launcher.write_bytes(b"old launcher")
+            launcher.chmod(0o755)
+            original_env = env.read_bytes()
+            previous_launcher = launcher.read_bytes()
+            tag = "a" * 32
+
+            with patch.object(ctl, "CONFIG", folder), patch.object(ctl, "APP", folder), \
+                 patch.object(ctl, "check_public_ports"), patch.object(ctl, "wait_for_https"), \
+                 patch.object(ctl, "systemctl") as systemctl, patch.object(ctl, "quiet_systemctl") as restore, \
+                 patch.object(ctl, "relay_ready") as ready, patch.object(ctl, "install") as install, \
+                 patch.object(ctl.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)), \
+                 contextlib.redirect_stdout(io.StringIO()) as output:
+                ready.side_effect = RuntimeError("Backend rejected the tag")
+                with self.assertRaisesRegex(RuntimeError, "rejected"):
+                    ctl.start(args(proxy_tag=tag))
+                self.assertEqual(env.read_bytes(), original_env)
+                self.assertEqual(launcher.read_bytes(), previous_launcher)
+                restore.assert_called_once_with("restart", ctl.BACKEND)
+
+                ready.side_effect = None
+                systemctl.reset_mock()
+                ctl.start(args(proxy_tag=tag))
+                self.assertEqual([call.args for call in systemctl.call_args_list],
+                                 [("restart", ctl.BACKEND), ("start", "caddy.service", ctl.RELAY, ctl.TIMER)])
+                install.assert_not_called()
+                self.assertEqual(ctl.backend_environment()["WEB_PROXY_TAG"], tag)
+                self.assertEqual(ctl.backend_environment()["WEB_STATS_PORT"], "18888")
+                self.assertEqual(launcher.read_bytes(), (ctl.SOURCE / "run-backend.sh").read_bytes())
+                self.assertTrue(launcher.stat().st_mode & 0o100)
+                self.assertEqual(secret.read_text(), "test-secret")
+                self.assertIn("tg://webproxy?server=proxy.example.com&secret=test-secret", output.getvalue())
 
     def test_https_rejects_an_unrelated_website(self):
         class Response(io.BytesIO):
@@ -149,17 +230,17 @@ class StartTests(unittest.TestCase):
                 old_settings = settings_path.read_bytes()
                 with patch.object(ctl, "relay_ready", side_effect=RuntimeError("Failed to start")):
                     with self.assertRaisesRegex(RuntimeError, "Failed to start"):
-                        ctl.upgrade(argparse.Namespace(stats_port=None, theme="privacy"))
+                        ctl.upgrade(argparse.Namespace(stats_port=None, theme="privacy", proxy_tag=None))
                     self.assertEqual((app / "bin/tproxy-server").read_bytes(), b"old")
                     self.assertEqual(settings_path.read_bytes(), old_settings)
                     self.assertEqual(list((app / "themes").iterdir()), [])
                 with patch.object(ctl, "relay_ready"):
-                    ctl.upgrade(argparse.Namespace(stats_port=None, theme="formline"))
+                    ctl.upgrade(argparse.Namespace(stats_port=None, theme="formline", proxy_tag=None))
                 site = Path(ctl.read_json(settings_path)["public_dir"])
                 self.assertIn("Formline", (site / "index.html").read_text())
                 self.assertFalse((site / "privacy").exists())
                 with patch.object(ctl, "relay_ready"):
-                    ctl.upgrade(argparse.Namespace(stats_port=None, theme="privacy"))
+                    ctl.upgrade(argparse.Namespace(stats_port=None, theme="privacy", proxy_tag=None))
                 privacy = Path(ctl.read_json(settings_path)["public_dir"])
                 self.assertIn("Privacy Center", (privacy / "index.html").read_text())
                 self.assertTrue((privacy / "privacy.txt").is_file())
@@ -180,7 +261,7 @@ class StartTests(unittest.TestCase):
             dashboard_config.write_text("{}")
             assets = config / "dashboard.js"
             assets.write_bytes(b"old")
-            arguments = argparse.Namespace(stats_port=None, theme=None)
+            arguments = argparse.Namespace(stats_port=None, theme=None, proxy_tag=None)
 
             def failing_restart(operation, *_):
                 if operation == "try-restart":
@@ -200,6 +281,27 @@ class StartTests(unittest.TestCase):
                 systemctl.assert_called_with("try-restart", ctl.DASHBOARD)
                 self.assertEqual(assets.read_bytes(), b"new")
                 self.assertEqual(dashboard_config.read_text(), "{}")
+
+    def test_upgrade_sets_preserves_clears_and_restores_the_proxy_tag(self):
+        with tempfile.TemporaryDirectory() as work:
+            config = Path(work)
+            env = config / "backend.env"
+            env.write_text("WEB_BACKEND_PORT=12398\nWEB_STATS_PORT=18888\n")
+            (config / "relay.json").write_text(json.dumps({
+                "listen": "127.0.0.1:18180", "admin_listen": "127.0.0.1:18181",
+            }))
+            with patch.object(ctl, "CONFIG", config), patch.object(ctl, "package_programs", return_value={}), \
+                 patch.object(ctl, "relay_check_config"), patch.object(ctl, "relay_ready") as ready, \
+                 patch.object(ctl, "systemctl"), patch.object(ctl, "quiet_systemctl"), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                for tag, expected in (("a" * 32, "a" * 32), (None, "a" * 32), ("", "")):
+                    ctl.upgrade(argparse.Namespace(stats_port=None, theme=None, proxy_tag=tag))
+                    self.assertEqual(ctl.backend_environment()["WEB_PROXY_TAG"], expected)
+                previous = env.read_bytes()
+                ready.side_effect = RuntimeError("Backend did not load the tag")
+                with self.assertRaisesRegex(RuntimeError, "did not load"):
+                    ctl.upgrade(argparse.Namespace(stats_port=None, theme=None, proxy_tag="b" * 32))
+                self.assertEqual(env.read_bytes(), previous)
 
 
 if __name__ == "__main__":
