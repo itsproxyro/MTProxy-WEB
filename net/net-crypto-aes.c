@@ -77,34 +77,32 @@ void fetch_aes_crypto_stat (int *allocated_aes_crypto_ptr, int *allocated_aes_cr
 
 aes_secret_t main_secret;
 
-int aes_crypto_init (connection_job_t c, void *key_data, int key_data_len) {
+static int aes_crypto_init_mode (connection_job_t c, void *key_data, int key_data_len,
+                                 const EVP_CIPHER *cipher, int encrypt_on_read) {
   assert (key_data_len == sizeof (struct aes_key_data));
-  struct aes_crypto *T = NULL;
-  assert (!posix_memalign ((void **)&T, 16, sizeof (struct aes_crypto)));
+  struct aes_crypto *T;
+  if (posix_memalign ((void **) &T, 16, sizeof (*T))) {
+    return -1;
+  }
   struct aes_key_data *D = key_data;
-  assert (T);
-
-  MODULE_STAT->allocated_aes_crypto ++;
-  
-  T->read_aeskey = evp_cipher_ctx_init (EVP_aes_256_cbc(), D->read_key, D->read_iv, 0);
-  T->write_aeskey = evp_cipher_ctx_init (EVP_aes_256_cbc(), D->write_key, D->write_iv, 1);
+  T->read_aeskey = evp_cipher_ctx_init (cipher, D->read_key, D->read_iv, encrypt_on_read);
+  T->write_aeskey = T->read_aeskey ? evp_cipher_ctx_init (cipher, D->write_key, D->write_iv, 1) : NULL;
+  if (!T->write_aeskey) {
+    EVP_CIPHER_CTX_free (T->read_aeskey);
+    free (T);
+    return -1;
+  }
+  MODULE_STAT->allocated_aes_crypto++;
   CONN_INFO(c)->crypto = T;
   return 0;
 }
 
-int aes_crypto_ctr128_init (connection_job_t c, void *key_data, int key_data_len) {
-  assert (key_data_len == sizeof (struct aes_key_data));
-  struct aes_crypto *T = NULL;
-  assert (!posix_memalign ((void **)&T, 16, sizeof (struct aes_crypto)));
-  struct aes_key_data *D = key_data;
-  assert (T);
+int aes_crypto_init (connection_job_t c, void *key_data, int key_data_len) {
+  return aes_crypto_init_mode (c, key_data, key_data_len, EVP_aes_256_cbc (), 0);
+}
 
-  MODULE_STAT->allocated_aes_crypto ++;
-  
-  T->read_aeskey = evp_cipher_ctx_init (EVP_aes_256_ctr(), D->read_key, D->read_iv, 1); // NB: is_encrypt == 1 here!
-  T->write_aeskey = evp_cipher_ctx_init (EVP_aes_256_ctr(), D->write_key, D->write_iv, 1);
-  CONN_INFO(c)->crypto = T;
-  return 0;
+int aes_crypto_ctr128_init (connection_job_t c, void *key_data, int key_data_len) {
+  return aes_crypto_init_mode (c, key_data, key_data_len, EVP_aes_256_ctr (), 1);
 }
 
 int aes_crypto_free (connection_job_t c) {
@@ -129,9 +127,7 @@ int aes_crypto_free (connection_job_t c) {
 int aes_initialized;
 static char rand_buf[64];
 
-// filename = 0 -- use DEFAULT_PWD_FILE
-// 1 = init ok, else < 0
-int aes_load_pwd_file (const char *filename) {
+int aes_seed_random (void) {
   int h = open ("/dev/random", O_RDONLY | O_NONBLOCK);
   int r = 0;
 
@@ -168,19 +164,27 @@ int aes_load_pwd_file (const char *filename) {
   *(long *) rand_buf ^= lrand48_j();
 
   srand48 (*(long *)rand_buf);
+  return 0;
+}
 
+// filename = 0 -- use DEFAULT_PWD_FILE
+// 1 = init ok, else < 0
+int aes_load_pwd_file (const char *filename) {
+  if (aes_seed_random () < 0) {
+    return -1;
+  }
   if (!filename) {
     filename = DEFAULT_PWD_FILE;
   }
 
-  h = open (filename, O_RDONLY);
+  int h = open (filename, O_RDONLY);
 
   if (h < 0) {
     vkprintf (1, "cannot open password file %s: %m\n", filename);
     return -0x80000000;
   }
 
-  r = read (h, pwd_config_buf, MAX_PWD_CONFIG_LEN + 1);
+  int r = read (h, pwd_config_buf, MAX_PWD_CONFIG_LEN + 1);
 
   close (h);
 

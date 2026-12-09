@@ -39,6 +39,7 @@
 #define MODULE raw_msg_buffer
 
 int allocated_buffer_chunks, max_allocated_buffer_chunks, max_buffer_chunks;
+static int reserved_buffer_chunks;
 long long max_allocated_buffer_bytes; 
 
 MODULE_STAT_TYPE {
@@ -163,13 +164,17 @@ static void unlock_chunk (struct msg_buffers_chunk *C) {
 struct msg_buffers_chunk *alloc_new_msg_buffers_chunk (struct msg_buffers_chunk *CH) {
   unsigned magic = CH->magic;
   assert (magic == MSG_CHUNK_HEAD_MAGIC || magic == MSG_CHUNK_HEAD_LOCKED_MAGIC);
-  if (allocated_buffer_chunks >= max_buffer_chunks) {
-    // ML
-    return 0;
-  }
+  int reserved = __atomic_load_n (&reserved_buffer_chunks, __ATOMIC_RELAXED);
+  do {
+    if (reserved >= max_buffer_chunks) {
+      return NULL;
+    }
+  } while (!__atomic_compare_exchange_n (&reserved_buffer_chunks, &reserved, reserved + 1,
+                                         0, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
   struct msg_buffers_chunk *C = malloc (MSG_BUFFERS_CHUNK_SIZE);
   if (!C) {
-    return 0;
+    __atomic_sub_fetch (&reserved_buffer_chunks, 1, __ATOMIC_RELAXED);
+    return NULL;
   }
 
   int buffer_size = CH->buffer_size, two_power, chunk_buffers;
@@ -205,19 +210,6 @@ struct msg_buffers_chunk *alloc_new_msg_buffers_chunk (struct msg_buffers_chunk 
 
   C->refcnt = 1;
 
-  lock_chunk_head (CH);
-
-  CH->tot_buffers += chunk_buffers;
-  CH->free_buffers += chunk_buffers;
-  CH->tot_chunks++;
-  
-  C->ch_next = CH->ch_next;
-  C->ch_prev = CH;
-  CH->ch_next = C;
-  C->ch_next->ch_prev = C;
-
-  unlock_chunk_head (CH);
-  
   MODULE_STAT->allocated_buffer_bytes += MSG_BUFFERS_CHUNK_SIZE;  
   __sync_fetch_and_add (&allocated_buffer_chunks, 1);
 
@@ -260,6 +252,19 @@ struct msg_buffers_chunk *alloc_new_msg_buffers_chunk (struct msg_buffers_chunk 
   }
 
   C->free_block_queue = alloc_mp_queue_w ();
+
+  lock_chunk_head (CH);
+
+  CH->tot_buffers += chunk_buffers;
+  CH->free_buffers += chunk_buffers;
+  CH->tot_chunks++;
+
+  C->ch_next = CH->ch_next;
+  C->ch_prev = CH;
+  CH->ch_next = C;
+  C->ch_next->ch_prev = C;
+
+  unlock_chunk_head (CH);
 
   //vkprintf (0, "allocated chunk %p\n", C);
   return C;

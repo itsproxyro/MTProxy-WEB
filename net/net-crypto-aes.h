@@ -77,6 +77,7 @@ struct aes_crypto {
 extern int aes_initialized;
 
 int aes_load_pwd_data (void *data, int len);
+int aes_seed_random (void);
 int aes_load_pwd_file (const char *filename);
 int aes_load_random (void);
 int aes_get_pwd_data (void *data, int len);

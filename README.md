@@ -62,10 +62,11 @@ Also feel free to check out other options using `mtproto-proxy --help`.
 
 ## Capacity and failure recovery
 
-- `-C` caps accepted clients per worker. Leave room below the effective `-c` ceiling for Telegram connections, statistics, and internal descriptors. `-c` is bounded by the compiled per-process ceiling of 65,536 descriptors and the available Linux file limit.
-- `--msg-buffers-size` sets the message-buffer pool budget per process. Track buffer pressure, accepted clients, and queue or network drops before tuning the value. Worker counts multiply the memory budget.
-- In `-M` mode, the supervisor logs the terminating signal or exit status and restarts are handled by the service manager. Independently supervised proxy instances isolate failures when uninterrupted service across workers is required.
-- The number of simultaneous sockets and achievable throughput depend on client traffic, host limits, and usable link speed. Measure traffic and reconnect rate under the expected workload.
+- `-C` caps accepted client TCP connections across the `-H` listeners of each worker. `-C 0` disables that quota. Leave room below the effective `-c` ceiling for Telegram connections, statistics, and internal descriptors. `-c` is bounded by the compiled per-process ceiling of 65,536 descriptors and Linux `RLIMIT_NOFILE`.
+- `--msg-buffers-size` sets the message-buffer pool budget per process. Track buffer pressure, accepted client connections, and queue or network drops before tuning the value. Worker counts multiply the pool budget. The pool excludes kernel socket buffers and other process allocations.
+- In `-M` mode, the original process supervises the workers and a separate statistics process. A worker exit closes its own connections. The supervisor starts a replacement with a retry delay that grows from one second to at most 32 seconds across repeated failures. Send `SIGTERM` or `SIGINT` to the supervisor to stop the group. `/stats` reports `supervisor_pid`, `workers_running` and individual worker PIDs. Worker counters in aggregate statistics describe the current worker processes.
+- `--http-stats -p 8888` serves statistics on `127.0.0.1:8888`, including with `-6`. The `-6` option enables the dual-stack client listener. Outbound datacenter sockets use the address family of the configured target.
+- The number of simultaneous sockets and achievable throughput depend on client traffic, host limits, and usable link speed. Measure traffic and reconnect rate under the expected workload. TCP connections, WEB sessions, and individual users are different units.
 
 ## Random padding
 Due to some ISPs detecting MTProxy by packet sizes, random padding is

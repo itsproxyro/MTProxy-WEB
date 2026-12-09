@@ -1293,6 +1293,10 @@ int tcp_rpcs_compact_parse_execute (connection_job_t C) {
         int encrypted_size = get_domain_server_hello_encrypted_size (info);
         int response_size = 127 + 6 + 5 + encrypted_size;
         unsigned char *buffer = malloc (32 + response_size);
+        if (!buffer) {
+          fail_connection_no_buffers (C);
+          return NEED_MORE_BYTES;
+        }
         assert (buffer != NULL);
         memcpy (buffer, client_random, 32);
         unsigned char *response_buffer = buffer + 32;
@@ -1338,7 +1342,15 @@ int tcp_rpcs_compact_parse_execute (connection_job_t C) {
         memcpy (response_buffer + 11, server_random, 32);
 
         struct raw_message *m = calloc (sizeof (struct raw_message), 1);
-        rwm_create (m, response_buffer, response_size);
+        if (!m || rwm_create (m, response_buffer, response_size) != response_size) {
+          if (m) {
+            rwm_free (m);
+            free (m);
+          }
+          free (buffer);
+          fail_connection_no_buffers (C);
+          return NEED_MORE_BYTES;
+        }
         mpq_push_w (c->out_queue, m, 0);
         job_signal (JOB_REF_CREATE_PASS (C), JS_RUN);
 
@@ -1405,7 +1417,10 @@ int tcp_rpcs_compact_parse_execute (connection_job_t C) {
           sha256 (k, 48, key_data.write_key);
         }
 
-        aes_crypto_ctr128_init (C, &key_data, sizeof (key_data));
+        if (aes_crypto_ctr128_init (C, &key_data, sizeof (key_data)) < 0) {
+          fail_connection_no_buffers (C);
+          return NEED_MORE_BYTES;
+        }
         assert (c->crypto);
         struct aes_crypto *T = c->crypto;
 
@@ -1434,6 +1449,9 @@ int tcp_rpcs_compact_parse_execute (connection_job_t C) {
               break;
           }
           assert (c->type->crypto_decrypt_input (C) >= 0);
+          if (c->flags & (C_FAILED | C_ERROR | C_NET_FAILED)) {
+            return NEED_MORE_BYTES;
+          }
 
           int target = *(short *)(random_header + 60);
           D->extra_int4 = target;

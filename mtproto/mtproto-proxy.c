@@ -38,6 +38,8 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
+#include <stddef.h>
 #include <netdb.h>
 #include <ctype.h>
 #include <openssl/rand.h>
@@ -406,8 +408,8 @@ struct worker_stats {
 };
 
 struct worker_stats *WStats;
-int worker_id, workers, slave_mode, parent_pid;
-int pids[MAX_WORKERS];
+int worker_id, workers, slave_mode;
+static int *worker_pids;
 
 long long get_queries;
 int pending_http_queries;
@@ -539,6 +541,10 @@ void update_local_stats (void) {
 }
 
 static int read_worker_stats (int worker, struct worker_stats *snapshot) {
+  int pid = __atomic_load_n (&worker_pids[worker], __ATOMIC_ACQUIRE);
+  if (!pid) {
+    return 0;
+  }
   // Writers update one copy at a time. Never block the stats listener on a worker.
   for (int attempt = 0; attempt < 4; attempt++) {
     const struct worker_stats *slot = &WStats[worker * 2 + (attempt & 1)];
@@ -546,7 +552,8 @@ static int read_worker_stats (int worker, struct worker_stats *snapshot) {
     if (!(sequence & 1)) {
       memcpy (snapshot, slot, sizeof (*snapshot));
       __atomic_thread_fence (__ATOMIC_SEQ_CST);
-      if (sequence == __atomic_load_n (&slot->cnt, __ATOMIC_RELAXED)) {
+      if (snapshot->updated_at && sequence == __atomic_load_n (&slot->cnt, __ATOMIC_RELAXED)
+          && pid == __atomic_load_n (&worker_pids[worker], __ATOMIC_ACQUIRE)) {
         return 1;
       }
     }
@@ -587,6 +594,15 @@ void mtfront_prepare_stats (stats_buffer_t *sb) {
 
   sb_prepare (sb);
   sb_memory (sb, AM_GET_MEMORY_USAGE_SELF);
+  if (workers) {
+    int running = 0;
+    for (int i = 0; i < workers; i++) {
+      int pid = __atomic_load_n (&worker_pids[i], __ATOMIC_ACQUIRE);
+      running += pid != 0;
+      sb_printf (sb, "worker_%d_pid\t%d\n", i, pid);
+    }
+    sb_printf (sb, "workers_running\t%d\nsupervisor_pid\t%d\n", running, (int) getppid ());
+  }
 
 #define S(x)	((x)+(sum.x))
 #define S1(x)	(sum.x)
@@ -2067,96 +2083,6 @@ void init_ct_server_mtfront (void) {
  *
  */
 
-static void check_children_dead (void) {
-  int i, j;
-  for (j = 0; j < 11; j++) {
-    for (i = 0; i < workers; i++) {
-      if (pids[i]) {
-        int status = 0;
-        int res = waitpid (pids[i], &status, WNOHANG);
-        if (res == pids[i]) {
-          if (WIFEXITED (status) || WIFSIGNALED (status)) {
-            pids[i] = 0;
-          } else {
-            break;
-          }
-        } else if (res == 0) {
-          break;
-        } else if (res != -1 || errno != EINTR) {
-          pids[i] = 0;
-        } else {
-          break;
-        }
-      }
-    }
-    if (i == workers) {
-      break;
-    }
-    if (j < 10) {
-      usleep (100000);
-    }
-  }
-  if (j == 11) {
-    int cnt = 0;
-    for (i = 0; i < workers; i++) {
-      if (pids[i]) {
-        ++cnt;
-        kill (pids[i], SIGKILL);
-      }
-    }
-    kprintf ("WARNING: %d children unfinished --> they are now killed\n", cnt);
-  }
-}
-
-static void kill_children (int signal) {
-  int i;
-  assert (workers);
-  for (i = 0; i < workers; i++) {
-    if (pids[i]) {
-      kill (pids[i], signal);
-    }
-  }
-}
-
-// SIGCHLD
-void on_child_termination (void) {
-}
-
-void check_children_status (void) {
-  if (workers) {
-    int i;
-    for (i = 0; i < workers; i++) {
-      int status = 0;
-      int res = waitpid (pids[i], &status, WNOHANG);
-      if (res == pids[i]) {
-        if (WIFEXITED (status) || WIFSIGNALED (status)) {
-          if (WIFSIGNALED (status)) {
-            kprintf ("Worker %d terminated by signal %d; stopping worker group\n", pids[i], WTERMSIG (status));
-          } else {
-            kprintf ("Worker %d exited with status %d; stopping worker group\n", pids[i], WEXITSTATUS (status));
-          }
-          pids[i] = 0;
-          kill_children (SIGTERM);
-          check_children_dead ();
-          exit (EXIT_FAILURE);
-        }
-      } else if (res == 0) {
-      } else if (res != -1 || errno != EINTR) {
-        kprintf ("Child %d: unknown result during wait (%d, %m), aborting\n", pids[i], res);
-        pids[i] = 0;
-        kill_children (SIGTERM);
-        check_children_dead ();
-        exit (EXIT_FAILURE);
-      }
-    }
-  } else if (slave_mode) {
-    if (getppid () != parent_pid) {
-      kprintf ("Parent %d is changed to %d, aborting\n", parent_pid, getppid ());
-      exit (EXIT_FAILURE);
-    }
-  }
-}
-
 void check_special_connections_overflow (void) {
   if (max_special_connections && !slave_mode) {
     struct worker_stats sum;
@@ -2170,7 +2096,6 @@ void check_special_connections_overflow (void) {
 }
 
 void cron (void) {
-  check_children_status ();
   check_special_connections_overflow ();
   check_all_conn_buffers ();
 }
@@ -2180,6 +2105,7 @@ int http_ports_num;
 int http_sfd[MAX_HTTP_LISTEN_PORTS], http_port[MAX_HTTP_LISTEN_PORTS];
 static int domain_count;
 static int secret_count;
+static int check_config_only;
 static int have_client_listen_ipv4;
 static struct in_addr client_listen_ipv4;
 
@@ -2196,7 +2122,11 @@ void mtfront_pre_loop (void) {
   }
   if (!workers) {
     for (i = 0; i < http_ports_num; i++) {
-      init_listening_tcpv6_connection (http_sfd[i], &ct_tcp_rpc_ext_server_mtfront, &ext_rpc_methods, enable_ipv6 | SM_LOWPRIO | (domain_count == 0 ? SM_NOQACK : 0) | (max_special_connections ? SM_SPECIAL : 0));
+      if (init_listening_tcpv6_connection (http_sfd[i], &ct_tcp_rpc_ext_server_mtfront, &ext_rpc_methods,
+          enable_ipv6 | SM_LOWPRIO | (domain_count == 0 ? SM_NOQACK : 0) | (max_special_connections ? SM_SPECIAL : 0)) < 0) {
+        kprintf ("cannot initialize client listener on port %d\n", http_port[i]);
+        exit (1);
+      }
       // assert (setsockopt (http_sfd[i], IPPROTO_TCP, TCP_MAXSEG, (int[]){1410}, sizeof (int)) >= 0);
       // assert (setsockopt (http_sfd[i], IPPROTO_TCP, TCP_NODELAY, (int[]){1}, sizeof (int)) >= 0);
       if (window_clamp) {
@@ -2214,13 +2144,6 @@ void mtfront_pre_loop (void) {
 
 void precise_cron (void) {
   update_local_stats ();
-}
-
-void mtfront_sigusr1_handler (void) {
-  reopen_logs_ext (slave_mode);
-  if (workers) {
-    kill_children (SIGUSR1);
-  }
 }
 
 /*
@@ -2293,6 +2216,9 @@ int f_parse_option (int val) {
     engine_set_http_fallback (&ct_http_server, &http_methods_stats);
     mtproto_front_functions.flags &= ~ENGINE_NO_PORT;
     break;
+  case 2002:
+    check_config_only = 1;
+    break;
   case 2001:
     if (inet_pton (AF_INET, optarg, &client_listen_ipv4) != 1) {
       kprintf ("--client-listen-ipv4 requires a numeric IPv4 address\n");
@@ -2351,6 +2277,7 @@ int f_parse_option (int val) {
 }
 
 void mtfront_prepare_parse_options (void) {
+  parse_option ("check-config", no_argument, 0, 2002, "validate the routes and AES secret without starting listeners");
   parse_option ("http-stats", no_argument, 0, 2000, "allow http server to answer on stats queries");
   parse_option ("client-listen-ipv4", required_argument, 0, 2001, "bind only the -H client listeners to this IPv4 address");
   parse_option ("mtproto-secret", required_argument, 0, 'S', "16-byte secret in hex mode");
@@ -2386,6 +2313,16 @@ void mtfront_pre_init (void) {
 
   vkprintf (1, "config loaded!\n");
 
+  if (check_config_only) {
+    const char *secret_file = engine_get_aes_pwd_file ();
+    int loaded = aes_load_pwd_file (secret_file);
+    if (loaded < 0 && (secret_file || loaded != -0x80000000)) {
+      exit (1);
+    }
+    puts ("configuration is valid");
+    exit (0);
+  }
+
   if (domain_count) {
     tcp_rpc_init_proxy_domains();
 
@@ -2413,40 +2350,193 @@ void mtfront_pre_init (void) {
     }
   }
 
-  if (workers) {
-    if (!kdb_hosts_loaded) {
-      kdb_load_hosts ();
+}
+
+struct supervised_child {
+  pid_t pid;
+  double started_at, retry_at;
+  unsigned int failures;
+};
+
+static void clear_worker_stats (int worker) {
+  __atomic_store_n (&worker_pids[worker], 0, __ATOMIC_RELEASE);
+  for (int i = 0; i < 2; i++) {
+    struct worker_stats *slot = &WStats[worker * 2 + i];
+    // A worker can die during an update. Keep the sequence advancing across generations.
+    int sequence = __atomic_load_n (&slot->cnt, __ATOMIC_RELAXED) | 1;
+    __atomic_store_n (&slot->cnt, sequence, __ATOMIC_SEQ_CST);
+    memset ((char *) slot + offsetof (struct worker_stats, updated_at), 0,
+            sizeof (*slot) - offsetof (struct worker_stats, updated_at));
+    __atomic_store_n (&slot->cnt, sequence + 1, __ATOMIC_RELEASE);
+  }
+}
+
+static void retry_child (struct supervised_child *child, double monotonic_now) {
+  if (monotonic_now - child->started_at >= 30) {
+    child->failures = 0;
+  }
+  unsigned int delay = 1U << child->failures;
+  if (child->failures < 5) {
+    child->failures++;
+  }
+  child->retry_at = monotonic_now + delay;
+}
+
+static void stop_children (struct supervised_child *children, int count) {
+  for (int i = 0; i < count; i++) {
+    if (children[i].pid) {
+      kill (children[i].pid, SIGTERM);
     }
-    WStats = mmap (0, 2 * workers * sizeof (struct worker_stats), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-    if (WStats == MAP_FAILED) {
-      kprintf ("cannot allocate shared worker statistics: %m\n");
+  }
+  double deadline = get_utime_monotonic () + 2;
+  for (int i = 0; i < count; i++) {
+    pid_t pid = children[i].pid;
+    if (!pid) {
+      continue;
+    }
+    int result;
+    do {
+      result = waitpid (pid, NULL, WNOHANG);
+      if (result == 0) {
+        if (get_utime_monotonic () >= deadline) {
+          kill (pid, SIGKILL);
+          do {
+            result = waitpid (pid, NULL, 0);
+          } while (result < 0 && errno == EINTR);
+        } else {
+          usleep (20000);
+        }
+      }
+    } while (result == 0 || (result < 0 && errno == EINTR));
+  }
+}
+
+static void prepare_supervised_child (int slot, pid_t supervisor, const sigset_t *previous_mask) {
+  if (prctl (PR_SET_PDEATHSIG, SIGKILL) < 0 || getppid () != supervisor) {
+    _exit (1);
+  }
+  if (slot < workers) {
+    worker_id = slot;
+    workers = 0;
+    slave_mode = 1;
+    engine_enable_slave_mode ();
+    engine_state->do_not_open_port = 1;
+    default_close_network_sockets ();
+  } else {
+    for (int i = 0; i < http_ports_num; i++) {
+      close (http_sfd[i]);
+    }
+  }
+  if (sigprocmask (SIG_SETMASK, previous_mask, NULL) < 0 || aes_seed_random () < 0) {
+    _exit (1);
+  }
+}
+
+static void mtfront_supervise (void) {
+  for (int i = 0; i < http_ports_num; i++) {
+    if (http_sfd[i] >= engine_state->maxconn) {
+      kprintf ("client listener on port %d exceeds the effective descriptor limit (-c)\n", http_port[i]);
       exit (1);
     }
-    // kprintf_multiprocessing_mode_enable ();
-    int real_parent_pid = getpid();
-    vkprintf (0, "creating %d workers\n", workers);
-    for (i = 0; i < workers; i++) {
-      int pid = fork ();
-      if (pid < 0) {
-        kprintf ("cannot start worker %d: %m\n", i);
-        kill_children (SIGTERM);
-        check_children_dead ();
-        exit (1);
+  }
+  if (!workers) {
+    return;
+  }
+  if (!engine_state->do_not_open_port) {
+    if (engine_state->port <= 0) {
+      kprintf ("fatal: port isn't defined\n");
+      exit (1);
+    }
+    if (engine_state->sfd <= 0) {
+      try_open_port (engine_state->port, 1);
+    }
+    if (engine_state->sfd >= engine_state->maxconn) {
+      kprintf ("statistics listener exceeds the effective descriptor limit (-c)\n");
+      exit (1);
+    }
+  }
+  if (daemonize) {
+    reopen_logs_ext (0);
+  }
+  WStats = mmap (NULL, 2 * workers * sizeof (*WStats) + workers * sizeof (*worker_pids),
+                PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  if (WStats == MAP_FAILED) {
+    kprintf ("cannot allocate shared worker statistics: %m\n");
+    exit (1);
+  }
+  worker_pids = (int *) (WStats + 2 * workers);
+
+  // The supervisor stays single-threaded and retains the listening sockets. Its children
+  // finish engine startup independently, so a replacement never inherits a running job system.
+  sigset_t signals, previous_mask;
+  sigemptyset (&signals);
+  sigaddset (&signals, SIGINT);
+  sigaddset (&signals, SIGTERM);
+  sigaddset (&signals, SIGCHLD);
+  sigaddset (&signals, SIGUSR1);
+  if (sigprocmask (SIG_BLOCK, &signals, &previous_mask) < 0) {
+    kprintf ("cannot block supervisor signals: %m\n");
+    exit (1);
+  }
+  struct supervised_child children[MAX_WORKERS + 1] = {0};
+  pid_t supervisor = getpid ();
+  int result = EXIT_SUCCESS;
+  vkprintf (0, "supervising %d workers\n", workers);
+  while (1) {
+    const struct timespec timeout = {.tv_nsec = 100000000};
+    int sig = sigtimedwait (&signals, NULL, &timeout);
+    if (sig == SIGTERM || sig == SIGINT) {
+      break;
+    }
+    if (sig < 0 && errno != EAGAIN && errno != EINTR) {
+      kprintf ("cannot wait for supervisor signals: %m\n");
+      result = EXIT_FAILURE;
+      break;
+    }
+    if (sig == SIGUSR1) {
+      reopen_logs_ext (0);
+    }
+    double monotonic_now = get_utime_monotonic ();
+    for (int i = 0; i <= workers; i++) {
+      struct supervised_child *child = &children[i];
+      if (child->pid) {
+        int status = 0;
+        pid_t reaped = waitpid (child->pid, &status, WNOHANG);
+        if (reaped == 0 || (reaped < 0 && errno == EINTR)) {
+          if (sig == SIGUSR1) {
+            kill (child->pid, SIGUSR1);
+          }
+          continue;
+        }
+        kprintf ("%s slot %d PID %d stopped (wait status %#x)\n",
+                 i < workers ? "Worker" : "Statistics", i, child->pid, status);
+        child->pid = 0;
+        if (i < workers) {
+          clear_worker_stats (i);
+        }
+        retry_child (child, monotonic_now);
       }
-      if (!pid) {
-        worker_id = i;
-        workers = 0;
-        slave_mode = 1;
-        parent_pid = getppid ();
-        assert (parent_pid == real_parent_pid);
-	engine_enable_slave_mode ();
-	engine_state->do_not_open_port = 1;
-        break;
+      if (monotonic_now < child->retry_at) {
+        continue;
+      }
+      child->started_at = monotonic_now;
+      pid_t pid = fork ();
+      if (pid < 0) {
+        kprintf ("cannot start child in slot %d: %m\n", i);
+        retry_child (child, monotonic_now);
+      } else if (pid == 0) {
+        prepare_supervised_child (i, supervisor, &previous_mask);
+        return;
       } else {
-        pids[i] = pid;
+        child->pid = pid;
+        if (i < workers) {
+          __atomic_store_n (&worker_pids[i], pid, __ATOMIC_RELEASE);
+        }
       }
     }
   }
+  stop_children (children, workers + 1);
+  exit (result);
 }
 
 void mtfront_pre_start (void) {
@@ -2466,23 +2556,14 @@ void mtfront_pre_start (void) {
   assert (proxy_mode == PROXY_MODE_OUT);
 }
 
-void mtfront_on_exit (void) {
-  if (workers) {
-    if (signal_check_pending (SIGTERM)) {
-      kill_children (SIGTERM);
-    }
-    check_children_dead ();
-  }
-}
-
 server_functions_t mtproto_front_functions = {
   .default_modules_disabled = 0,
   .cron = cron,
   .precise_cron = precise_cron,
   .pre_init = mtfront_pre_init,
+  .pre_threads = mtfront_supervise,
   .pre_start = mtfront_pre_start,
   .pre_loop = mtfront_pre_loop,
-  .on_exit = mtfront_on_exit,
   .prepare_stats = mtfront_prepare_stats,
   .parse_option = f_parse_option,
   .prepare_parse_options = mtfront_prepare_parse_options,
@@ -2496,8 +2577,5 @@ server_functions_t mtproto_front_functions = {
 };
 
 int main (int argc, char *argv[]) {
-  mtproto_front_functions.allowed_signals |= SIG2INT (SIGCHLD);
-  mtproto_front_functions.signal_handlers[SIGCHLD] = on_child_termination;
-  mtproto_front_functions.signal_handlers[SIGUSR1] = mtfront_sigusr1_handler;
   return default_main (&mtproto_front_functions, argc, argv);
 }

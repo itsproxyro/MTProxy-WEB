@@ -144,7 +144,6 @@ static void set_maxconn (const char *argument) {
   }
   int limit = val <= 0 || val > MAX_CONNECTIONS ? MAX_CONNECTIONS : (int) val;
   engine_state->maxconn = limit;
-  tcp_set_max_connections (limit);
 }
 
 

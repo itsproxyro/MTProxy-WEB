@@ -188,13 +188,12 @@ static void raise_file_limit (int maxconn) /* {{{ */ {
     if ((rlim_t) maxconn > rlim.rlim_cur - gap) {
       maxconn = (int) (rlim.rlim_cur - gap);
     }
-    tcp_set_max_connections (maxconn);
-  } else {
-    if (raise_file_rlimit (maxconn + gap) < 0) {
-      kprintf ("fatal: cannot raise open file limit to %d\n", maxconn + gap);
-      exit (1);
-    }
+  } else if (raise_file_rlimit (maxconn + gap) < 0) {
+    kprintf ("fatal: cannot raise open file limit to %d\n", maxconn + gap);
+    exit (1);
   }
+  engine_state->maxconn = maxconn;
+  tcp_set_max_connections (maxconn);
 }
 /* }}} */
 
@@ -227,6 +226,10 @@ void engine_init (const char *const pwd_filename, int do_not_open_port) {
     assert (E->port >= 0);
   }
   
+  if (E->F->pre_threads) {
+    E->F->pre_threads ();
+  }
+
   unsigned int ipv4 = 0;
 
   if (E->settings_addr.s_addr) {

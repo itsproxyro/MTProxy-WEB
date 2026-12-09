@@ -1273,7 +1273,11 @@ int net_accept_new_connections (listening_connection_job_t LCJ) /* {{{ */ {
   unsigned peer_addrlen;
   int cfd, acc = 0;
 
-  while (Events[LC->fd].state & EVT_IN_EPOLL) {   
+  while (Events[LC->fd].state & EVT_IN_EPOLL) {
+    if ((LC->flags & C_SPECIAL) && __atomic_load_n (&active_special_connections, __ATOMIC_RELAXED) >= max_special_connections) {
+      epoll_remove (LC->fd);
+      break;
+    }
     peer_addrlen = sizeof (peer);
     memset (&peer, 0, sizeof (peer));
     cfd = accept4 (LC->fd, (struct sockaddr *) &peer, &peer_addrlen, SOCK_NONBLOCK | SOCK_CLOEXEC);
@@ -1746,7 +1750,9 @@ int create_new_connections (conn_target_job_t CTJ) /* {{{ */ {
     need_c = CT->max_connections;
   }
 
-  if (precise_now >= CT->next_reconnect || CT->active_outbound_connections) {
+  // A TCP connection can be active while the RPC handshake is still failing.
+  // Honor the target retry deadline even when another dial has reached TCP.
+  if (CT->outbound_connections < need_c && precise_now >= CT->next_reconnect) {
     struct tree_connection *T = CT->conn_tree;  
     if (T) {
       __sync_fetch_and_add (&T->refcnt, 1);
@@ -2054,7 +2060,7 @@ conn_target_job_t create_target (struct conn_target_info *source, int *was_creat
 
 void tcp_set_max_connections (int maxconn) /* {{{ */ {  
   max_connection_fd = maxconn;
-  if (!max_special_connections || max_special_connections > maxconn) {
+  if (max_special_connections > maxconn) {
     max_special_connections = maxconn;
   }
 }

@@ -89,6 +89,7 @@ typedef struct {
 
   void (*pre_init)(void);
 
+  void (*pre_threads)(void);
   void (*pre_start)(void);
 
   void (*pre_loop)(void);

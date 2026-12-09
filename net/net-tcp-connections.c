@@ -136,6 +136,9 @@ int cpu_tcp_server_reader (connection_job_t C) /* {{{ */ {
         
   if (c->crypto) {
     assert (c->type->crypto_decrypt_input (C) >= 0);
+    if (c->flags & (C_FAILED | C_ERROR | C_NET_FAILED)) {
+      return -1;
+    }
   }
 
   int r = c->in.total_bytes;
