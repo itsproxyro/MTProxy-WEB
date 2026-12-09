@@ -35,3 +35,7 @@ int cpu_tcp_aes_crypto_needed_output_bytes (connection_job_t c);
 int cpu_tcp_aes_crypto_ctr128_decrypt_input (connection_job_t c);
 int cpu_tcp_aes_crypto_ctr128_encrypt_output (connection_job_t c);
 int cpu_tcp_aes_crypto_ctr128_needed_output_bytes (connection_job_t c);
+
+// Set during option parsing, before workers and network threads start.
+extern int tcp_adaptive_transport;
+int tcp_transport_random_bytes (unsigned char *out, unsigned int len);

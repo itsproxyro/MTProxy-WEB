@@ -235,9 +235,21 @@ int tcp_rpc_write_packet_compact (connection_job_t C, struct raw_message *raw) {
   }
 
   if (TCP_RPC_DATA(C)->flags & RPC_F_PAD) {
-    int x = lrand48_j();
-    int y = lrand48_j() & 3;
-    if (rwm_push_data (raw, &x, y) != y) {
+    unsigned char padding[4];
+    int length;
+    if (tcp_adaptive_transport) {
+      if (!tcp_transport_random_bytes (padding, sizeof (padding))) {
+        rwm_free (raw);
+        fail_connection (C, -1);
+        return -1;
+      }
+      length = padding[3] & 3;
+    } else {
+      int random = lrand48_j ();
+      memcpy (padding, &random, sizeof (random));
+      length = lrand48_j () & 3;
+    }
+    if (length && rwm_push_data (raw, padding, length) != length) {
       rwm_free (raw);
       fail_connection_no_buffers (C);
       return -1;

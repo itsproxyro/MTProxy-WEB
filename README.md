@@ -69,13 +69,22 @@ Also feel free to check out other options using `mtproto-proxy --help`.
 - The number of simultaneous sockets and achievable throughput depend on client traffic, host limits, and usable link speed. Measure traffic and reconnect rate under the expected workload. TCP connections, WEB sessions, and individual users are different units.
 
 ## Random padding
-Due to some ISPs detecting MTProxy by packet sizes, random padding is
-added to packets if such mode is enabled.
+Prefix the secret in the client link with `dd` to request padded intermediate transport. Pass the original 32 hex digits to `-S`. The server appends 0 to 3 bytes of transport padding to ordinary responses in this mode.
 
-It's only enabled for clients which request it.
+## Adaptive transport
 
-Add `dd` prefix to secret (`cafe...babe` => `ddcafe...babe`) to enable
-this mode on client side.
+Use `--transport-profile adaptive` to enable this profile on the native proxy listener. A `dd` or `ee` client uses OpenSSL-generated randomness for outgoing transport padding within the existing 0 to 3 byte range. On an `ee` connection, the server also varies non-final application record payload lengths between 1280 and 1407 bytes when the pending output exceeds 1425 bytes. TCP may segment or coalesce records independently.
+
+For an existing native proxy, keep the same options and append `--transport-profile adaptive` before the configuration filename. Restart with the option omitted or with `--transport-profile standard` to restore the standard profile. Clients use the same `tg://proxy` links when switching profiles.
+
+For Fake TLS (`ee`), start a dedicated native proxy process with `-D DOMAIN` and a 16-byte `-S` secret. The link secret is `ee` followed by the original secret in hex and then the domain encoded in hex. The process becomes TLS-transport only. Use a separate proxy process for bare and `dd` links. Use an HTTPS origin you operate for `DOMAIN` and keep it separate from the proxy address to avoid a fallback loop. Run Fake TLS with `-M 0` so the replay cache is shared by every connection on that instance.
+
+The local regression suite uses a synthetic client and datacenter. Run it as a non-root user with Python 3 and the `cryptography` package installed.
+
+```bash
+python3 tests/transport_loopback.py objs/bin/mtproto-proxy --profile standard
+python3 tests/transport_loopback.py objs/bin/mtproto-proxy --profile adaptive
+```
 
 ## Systemd example configuration
 1. Create systemd service file (it's standard path for the most Linux distros, but you should check it before):

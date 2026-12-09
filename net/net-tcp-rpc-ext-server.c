@@ -28,6 +28,7 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <pthread.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,6 +36,7 @@
 #include <unistd.h>
 
 #include <openssl/bn.h>
+#include <openssl/crypto.h>
 #include <openssl/rand.h>
 
 #include "common/kprintf.h"
@@ -201,6 +203,11 @@ int tcp_proxy_pass_parse_execute (connection_job_t C) {
   struct connection_info *e = CONN_INFO(E);
 
   struct raw_message *r = malloc (sizeof (*r));
+  if (!r) {
+    job_decref (JOB_REF_PASS (E));
+    fail_connection_no_buffers (C);
+    return 0;
+  }
   rwm_move (r, &c->in);
   rwm_init (&c->in, 0);
   vkprintf (3, "proxying %d bytes to %s:%d\n", r->total_bytes, show_remote_ip (E), e->remote_port);
@@ -594,16 +601,22 @@ static int update_domain_info (struct domain_info *info) {
 
 #define TRIES 20
   int sockets[TRIES];
+  int sockets_opened = 0;
   int i;
   for (i = 0; i < TRIES; i++) {
     sockets[i] = socket (host->h_addrtype, SOCK_STREAM, IPPROTO_TCP);
     if (sockets[i] < 0) {
       kprintf ("Failed to open socket for %s: %s\n", domain, strerror (errno));
-      return 0;
+      goto socket_error;
+    }
+    sockets_opened++;
+    if (sockets[i] >= FD_SETSIZE) {
+      kprintf ("Socket descriptor is too large for the TLS domain check for %s\n", domain);
+      goto socket_error;
     }
     if (fcntl (sockets[i], F_SETFL, O_NONBLOCK) == -1) {
       kprintf ("Failed to make socket non-blocking: %s\n", strerror (errno));
-      return 0;
+      goto socket_error;
     }
 
     int e_connect;
@@ -634,7 +647,7 @@ static int update_domain_info (struct domain_info *info) {
 
     if (e_connect == -1 && errno != EINPROGRESS) {
       kprintf ("Failed to connect to %s: %s\n", domain, strerror (errno));
-      return 0;
+      goto socket_error;
     }
   }
 
@@ -827,6 +840,12 @@ static int update_domain_info (struct domain_info *info) {
     kprintf ("Multiple encrypted client data packets are unsupported, so handshake with %s will not be fully emulated\n", domain);
   }
   return 1;
+
+socket_error:
+  while (sockets_opened > 0) {
+    close (sockets[--sockets_opened]);
+  }
+  return 0;
 #undef TRIES
 }
 
@@ -928,6 +947,8 @@ static struct client_random *client_randoms[1 << RANDOM_HASH_BITS];
 
 static struct client_random *first_client_random;
 static struct client_random *last_client_random;
+// The replay window is shared by all connection threads in this process.
+static pthread_mutex_t client_random_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static struct client_random **get_client_random_bucket (unsigned char random[16]) {
   int i = RANDOM_HASH_BITS;
@@ -953,8 +974,11 @@ static int have_client_random (unsigned char random[16]) {
   return 0;
 }
 
-static void add_client_random (unsigned char random[16]) {
+static int add_client_random (unsigned char random[16]) {
   struct client_random *entry = malloc (sizeof (struct client_random));
+  if (!entry) {
+    return 0;
+  }
   memcpy (entry->random, random, 16);
   entry->time = now;
   entry->next_by_time = NULL;
@@ -969,6 +993,7 @@ static void add_client_random (unsigned char random[16]) {
   struct client_random **bucket = get_client_random_bucket (random);
   entry->next_by_hash = *bucket;
   *bucket = entry;
+  return 1;
 }
 
 #define MAX_CLIENT_RANDOM_CACHE_TIME 2 * 86400
@@ -1079,7 +1104,7 @@ static int proxy_connection (connection_job_t C, const struct domain_info *info)
 
 int tcp_rpcs_ext_alarm (connection_job_t C) {
   struct tcp_rpc_data *D = TCP_RPC_DATA (C);
-  if (D->in_packet_num == -3 && default_domain_info != NULL) {
+  if (D->in_packet_num == -3 && default_domain_info != NULL && !(CONN_INFO(C)->flags & C_IS_TLS)) {
     return proxy_connection (C, default_domain_info);
   }
   if (D->in_packet_num <= 0) {
@@ -1241,17 +1266,11 @@ int tcp_rpcs_compact_parse_execute (connection_job_t C) {
         memcpy (client_random, client_hello + 11, 32);
         memset (client_hello + 11, '\0', 32);
 
-        if (have_client_random (client_random)) {
-          vkprintf (1, "Receive again request with the same client random\n");
-          RETURN_TLS_ERROR(info);
-        }
-        delete_old_client_randoms();
-
         unsigned char expected_random[32];
         int secret_id;
         for (secret_id = 0; secret_id < ext_secret_cnt; secret_id++) {
           sha256_hmac (ext_secret[secret_id], 16, client_hello, len, expected_random);
-          if (memcmp (expected_random, client_random, 28) == 0) {
+          if (CRYPTO_memcmp (expected_random, client_random, 28) == 0) {
             break;
           }
         }
@@ -1259,13 +1278,26 @@ int tcp_rpcs_compact_parse_execute (connection_job_t C) {
           vkprintf (1, "Receive request with unmatched client random\n");
           RETURN_TLS_ERROR(info);
         }
-        // the request is authenticated: remember its client random before the timestamp check, so that a request
-        // rejected only because of its timestamp can't be repeated later, when its timestamp becomes acceptable.
-        // Requests with an unmatched client random are intentionally not remembered: they can't become valid
-        // without a restart, which empties the cache anyway, so remembering them would only let anyone grow it
-        add_client_random (client_random);
-        int timestamp = *(int *)(expected_random + 28) ^ *(int *)(client_random + 28);
-        if (!is_allowed_timestamp (timestamp)) {
+        int timestamp, timestamp_mask;
+        memcpy (&timestamp, client_random + 28, sizeof (timestamp));
+        memcpy (&timestamp_mask, expected_random + 28, sizeof (timestamp_mask));
+        timestamp ^= timestamp_mask;
+        pthread_mutex_lock (&client_random_lock);
+        if (have_client_random (client_random)) {
+          pthread_mutex_unlock (&client_random_lock);
+          vkprintf (1, "Receive again request with the same client random\n");
+          RETURN_TLS_ERROR(info);
+        }
+        delete_old_client_randoms ();
+        // Remember authenticated requests before the timestamp check, including future-dated requests.
+        if (!add_client_random (client_random)) {
+          pthread_mutex_unlock (&client_random_lock);
+          fail_connection_no_buffers (C);
+          return NEED_MORE_BYTES;
+        }
+        int timestamp_allowed = is_allowed_timestamp (timestamp);
+        pthread_mutex_unlock (&client_random_lock);
+        if (!timestamp_allowed) {
           RETURN_TLS_ERROR(info);
         }
 
@@ -1335,7 +1367,11 @@ int tcp_rpcs_compact_parse_execute (connection_job_t C) {
         response_buffer[pos++] = encrypted_size / 256;
         response_buffer[pos++] = encrypted_size % 256;
         assert (pos + encrypted_size == response_size);
-        RAND_bytes (response_buffer + pos, encrypted_size);
+        if (RAND_bytes (response_buffer + pos, encrypted_size) != 1) {
+          free (buffer);
+          fail_connection (C, -1);
+          return NEED_MORE_BYTES;
+        }
 
         unsigned char server_random[32];
         sha256_hmac (ext_secret[secret_id], 16, buffer, 32 + response_size, server_random);
@@ -1430,7 +1466,8 @@ int tcp_rpcs_compact_parse_execute (connection_job_t C) {
         if (tag == 0xdddddddd || tag == 0xeeeeeeee || tag == 0xefefefef) {
           if (tag != 0xdddddddd && allow_only_tls) {
             vkprintf (1, "Expected random padding mode\n");
-            RETURN_TLS_ERROR(default_domain_info);
+            fail_connection (C, -1);
+            return NEED_MORE_BYTES;
           }
           assert (rwm_skip_data (&c->in, 64) == 64);
           rwm_union (&c->in_u, &c->in);
@@ -1466,6 +1503,11 @@ int tcp_rpcs_compact_parse_execute (connection_job_t C) {
 
       if (ok) {
         continue;
+      }
+
+      if (c->flags & C_IS_TLS) {
+        fail_connection (C, -1);
+        return NEED_MORE_BYTES;
       }
 
       if (ext_secret_cnt > 0) {

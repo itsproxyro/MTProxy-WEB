@@ -30,12 +30,33 @@
 #include <stdio.h>
 #include <unistd.h>
 
-#include "net/net-connections.h"
+#include <openssl/rand.h>
+
+#include "net/net-tcp-connections.h"
 #include "net/net-msg.h"
 #include "net/net-msg-buffers.h"
 #include "crypto/aesni256.h"
 #include "net/net-crypto-aes.h"
 #include "kprintf.h"
+
+int tcp_adaptive_transport;
+
+int tcp_transport_random_bytes (unsigned char *out, unsigned int len) {
+  // Filled on demand by a network thread after the workers have forked.
+  static __thread unsigned char random_bytes[512];
+  static __thread unsigned int remaining;
+  assert (len <= sizeof (random_bytes));
+  if (remaining < len) {
+    if (RAND_bytes (random_bytes, sizeof (random_bytes)) != 1) {
+      remaining = 0;
+      return 0;
+    }
+    remaining = sizeof (random_bytes);
+  }
+  remaining -= len;
+  memcpy (out, random_bytes + remaining, len);
+  return 1;
+}
 
 
 int cpu_tcp_free_connection_buffers (connection_job_t C) /* {{{ */ {
@@ -274,9 +295,18 @@ int cpu_tcp_aes_crypto_ctr128_encrypt_output (connection_job_t C) /* {{{ */ {
     int len = c->out.total_bytes;
     if (c->flags & C_IS_TLS) {
       assert (c->left_tls_packet_length >= 0);
-      const int MAX_PACKET_LENGTH = 1425;
-      if (MAX_PACKET_LENGTH < len) {
-        len = MAX_PACKET_LENGTH;
+      const int max_record_length = 1425;
+      if (len > max_record_length) {
+        len = max_record_length;
+        if (tcp_adaptive_transport) {
+          unsigned char random;
+          if (!tcp_transport_random_bytes (&random, 1)) {
+            fail_connection (C, -1);
+            return -1;
+          }
+          // Rechunk the same CTR stream into valid 1280 to 1407 byte records.
+          len = 1280 + (random & 127);
+        }
       }
 
       unsigned char header[5] = {0x17, 0x03, 0x03, len >> 8, len & 255};

@@ -2219,6 +2219,16 @@ int f_parse_option (int val) {
   case 2002:
     check_config_only = 1;
     break;
+  case 2003:
+    if (!strcmp (optarg, "standard")) {
+      tcp_adaptive_transport = 0;
+    } else if (!strcmp (optarg, "adaptive")) {
+      tcp_adaptive_transport = 1;
+    } else {
+      kprintf ("--transport-profile must be standard or adaptive\n");
+      return -1;
+    }
+    break;
   case 2001:
     if (inet_pton (AF_INET, optarg, &client_listen_ipv4) != 1) {
       kprintf ("--client-listen-ipv4 requires a numeric IPv4 address\n");
@@ -2278,6 +2288,7 @@ int f_parse_option (int val) {
 
 void mtfront_prepare_parse_options (void) {
   parse_option ("check-config", no_argument, 0, 2002, "validate the routes and AES secret without starting listeners");
+  parse_option ("transport-profile", required_argument, 0, 2003, "standard (default) or adaptive for native dd and ee client transports");
   parse_option ("http-stats", no_argument, 0, 2000, "allow http server to answer on stats queries");
   parse_option ("client-listen-ipv4", required_argument, 0, 2001, "bind only the -H client listeners to this IPv4 address");
   parse_option ("mtproto-secret", required_argument, 0, 'S', "16-byte secret in hex mode");
