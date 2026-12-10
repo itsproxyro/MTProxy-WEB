@@ -539,9 +539,9 @@ def enable_dashboard(args):
     port = previous.get("listen_port", 18182)
     if not previous:
         check_ports((port,))
-    native_port = args.native_port if args.native_port is not None else previous.get("native_port", 8888)
+    native_port = args.native_port
     web_port = int(backend_environment().get("WEB_STATS_PORT") or 0) or None
-    if native_port == web_port:
+    if native_port is not None and native_port == web_port:
         status_line("NATIVE", "That port belongs to the WEB backend. Set --native-port to the native process's -p port.", "wait")
     relay_port = int(relay_settings["listen"].rsplit(":", 1)[1])
     admin_port = int(relay_settings["admin_listen"].rsplit(":", 1)[1])
@@ -590,7 +590,7 @@ def enable_http_dashboard(args):
     current_port = previous.get("listen_port")
     requested_port = getattr(args, "port", None)
     port = requested_port if requested_port is not None else previous.get("listen_port", 8080)
-    native_port = args.native_port if args.native_port is not None else previous.get("native_port", 8888)
+    native_port = args.native_port
     if port == native_port:
         raise ValueError("The HTTP dashboard port and the native proxy stats port must be different.")
     was_running = subprocess.run(("systemctl", "is-active", "--quiet", HTTP_DASHBOARD), check=False).returncode == 0
@@ -1176,7 +1176,7 @@ def main():
     stats_actions.add_parser("link", help="print the private dashboard URLs").set_defaults(handler=show_dashboard)
     stats_enable = stats_actions.add_parser("enable", help="publish statistics through WEB or standalone HTTP")
     stats_enable.add_argument("--ip", type=valid_public_ipv4, help="also publish over a public IPv4 TLS certificate")
-    stats_enable.add_argument("--native-port", type=valid_port, help="the native proxy's -p statistics port")
+    stats_enable.add_argument("--native-port", type=valid_port, help="pin one native stats port (default: automatic discovery)")
     stats_enable.add_argument("--rotate", action="store_true", help="replace the dashboard key")
     stats_enable.add_argument("--update-caddy", action="store_true", help="update packaged Caddy if IP TLS needs it")
     stats_enable.add_argument("--caddyfile", type=Path, default=DEFAULT_CADDYFILE)
@@ -1185,7 +1185,7 @@ def main():
     stats_http = stats_actions.add_parser("enable-http", help="publish a native-only dashboard over IPv4 HTTP")
     stats_http.add_argument("--ip", type=valid_http_ipv4, help="override IPv4 detection for the dashboard URL")
     stats_http.add_argument("--port", type=valid_port, help="the HTTP dashboard port (default: 8080)")
-    stats_http.add_argument("--native-port", type=valid_port, help="the native proxy's -p statistics port (default: 8888)")
+    stats_http.add_argument("--native-port", type=valid_port, help="pin one native stats port (default: automatic discovery)")
     stats_http.add_argument("--rotate", action="store_true", help="replace the HTTP dashboard key")
     stats_http.set_defaults(handler=enable_http_dashboard)
     carrier_parser = sub.add_parser("carrier")

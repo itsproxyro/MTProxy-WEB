@@ -53,7 +53,7 @@
           <table>
             <colgroup><col></colgroup><colgroup span="2"></colgroup><colgroup span="2" data-web-history></colgroup>
             <thead>
-              <tr><th scope="col" rowspan="2">Hour (UTC)</th><th scope="colgroup" colspan="2">Native</th><th scope="colgroup" colspan="2" data-web-history>WEB</th></tr>
+              <tr><th scope="col" rowspan="2">Hour (UTC)</th><th scope="colgroup" colspan="2">Native total</th><th scope="colgroup" colspan="2" data-web-history>WEB</th></tr>
               <tr><th scope="col">Average</th><th scope="col">Sampled peak</th><th scope="col" data-web-history>Average</th><th scope="col" data-web-history>Sampled peak</th></tr>
             </thead>
             <tbody id="hourly-connections"></tbody>
@@ -65,11 +65,8 @@
           <div><h2 id="raw-title">Raw statistics</h2><p class="source-caption">Original counters and diagnostics from each service.</p></div>
         </div>
         <div class="raw-toolbar">
-          <fieldset id="sources"><legend class="sr-only">Choose a service</legend>
-            <label><input type="radio" name="source" value="web" checked><span>WEB backend</span></label>
-            <label><input id="native-source" type="radio" name="source" value="native"><span>Native proxy</span></label>
-            <label><input type="radio" name="source" value="relay"><span>WEB relay</span></label>
-          </fieldset>
+          <label class="sr-only" for="sources">Statistics source</label>
+          <select id="sources" hidden></select>
           <label class="sr-only" for="search">Search statistics</label>
           <input type="search" dir="auto" id="search" placeholder="Filter counters…">
           <button class="button" type="button" id="copy" disabled>Copy output</button>

@@ -6,28 +6,28 @@ const time = new Intl.DateTimeFormat("en-US", {hour: "2-digit", minute: "2-digit
 const hour = new Intl.DateTimeFormat("en-GB", {month: "short", day: "numeric", hour: "2-digit",
   minute: "2-digit", hourCycle: "h23", timeZone: "UTC"});
 const activeCards = new Map();
-const label = {
-  web: ["WEB backend", "MTProto connections served through the relay"],
-  native: ["Native proxy", "Direct MTProxy connections"],
-};
 const missing = {
-  unconfigured: "A statistics port is required for this service.",
-  offline: "The configured statistics port is not responding.",
+  unconfigured: "Start this proxy with --http-stats and a separate -p statistics port.",
+  offline: "The proxy's statistics listener is not responding.",
   invalid: "The service returned an unrecognized statistics response.",
   configuration: "The WEB backend stats port could not be loaded.",
-  port_conflict: "This port belongs to the WEB backend. Set the native stats port to the native proxy's -p port.",
+  port_conflict: "This statistics port belongs to the WEB backend.",
+  no_native: "No running native MTProxy instance was found.",
+  discovery: "Native process discovery is unavailable. Check access to /proc.",
 };
-let sources = {};
+let rawReports = new Map();
+let rawOptions = "";
 let updating = false;
 
-for (const [source, [title, subtitle]] of Object.entries(label)) {
-  const card = select("#service-card").content.firstElementChild.cloneNode(true);
+function serviceCard(key, title, subtitle) {
+  let card = activeCards.get(key);
+  if (!card) {
+    card = select("#service-card").content.firstElementChild.cloneNode(true);
+    activeCards.set(key, card);
+  }
   card.querySelector("h2").textContent = title;
   card.querySelector(".source-caption").textContent = subtitle;
-  card.querySelector(".badge").textContent = "Checking";
-  card.querySelector(".summary").hidden = true;
-  select("#service-grid").append(card);
-  activeCards.set(source, card);
+  return card;
 }
 
 function format(value) {
@@ -151,9 +151,74 @@ function renderRelay(source) {
   ]);
 }
 
+function renderServices(data, nativeOnly) {
+  const cards = [];
+  const options = [];
+  const addProxy = (key, title, subtitle, report) => {
+    const card = serviceCard(key, title, subtitle);
+    renderService(card, report);
+    cards.push([key, card]);
+    options.push([key, title, report.raw]);
+  };
+
+  if (!nativeOnly) {
+    addProxy("web", "WEB backend", "MTProto connections served through the relay", data.sources.web);
+    options.push(["relay", "WEB relay", data.sources.relay.raw]);
+  }
+
+  const instances = data.nativeInstances || [];
+  if (instances.length) {
+    if (instances.length > 1) {
+      const total = data.nativeSummary;
+      const card = serviceCard("total", "Native total", format(total.count) + " proxy instances");
+      const warning = total.reporting < total.count ? total.reporting + " of " + total.count + " reporting" : "";
+      markStatus(card, {available: true}, warning);
+      card.querySelector(".summary").hidden = false;
+      card.querySelector(".diagnostics").hidden = true;
+      card.querySelector(".client-metric dd").textContent = format(total.clientConnections);
+      cards.push(["total", card]);
+    }
+    for (const instance of instances) {
+      const ports = instance.clientPorts;
+      const key = "native-" + (instance.pid || instance.statsPort);
+      const title = ports.length ? "Native · " + ports.map(port => ":" + port).join(", ")
+        : "Native · stats :" + instance.statsPort;
+      const subtitle = instance.statsPort ? "Stats port " + instance.statsPort : "Statistics listener unavailable";
+      addProxy(key, title, subtitle, instance);
+    }
+  } else {
+    addProxy("native", "Native proxy", "Direct MTProxy connections", data.sources.native);
+  }
+
+  const grid = select("#service-grid");
+  grid.dataset.nativeOnly = nativeOnly;
+  const elements = cards.map(([, card]) => card);
+  if (grid.children.length !== elements.length || elements.some((card, i) => grid.children[i] !== card)) {
+    grid.replaceChildren(...elements);
+  }
+  const visible = new Set(cards.map(([key]) => key));
+  for (const key of activeCards.keys()) if (!visible.has(key)) activeCards.delete(key);
+
+  const picker = select("#sources");
+  const signature = JSON.stringify(options.map(([key, title]) => [key, title]));
+  if (signature !== rawOptions) {
+    const previous = picker.value;
+    picker.replaceChildren(...options.map(([key, title]) => {
+      const option = document.createElement("option");
+      option.value = key;
+      option.textContent = title;
+      return option;
+    }));
+    picker.value = options.some(([key]) => key === previous) ? previous : options[0][0];
+    rawOptions = signature;
+  }
+  picker.hidden = options.length < 2;
+  rawReports = new Map(options.map(([key, , raw]) => [key, raw]));
+}
+
 function selectedSource() {
-  const key = select("[name=source]:checked").value;
-  return {key, report: sources[key]?.raw ?? ""};
+  const key = select("#sources").value;
+  return {key, report: rawReports.get(key) ?? ""};
 }
 
 function renderRaw() {
@@ -175,17 +240,10 @@ async function refresh() {
     const response = await fetch("data.json", {cache: "no-store", credentials: "omit"});
     if (!response.ok) throw Error("The statistics request failed.");
     const data = await response.json();
-    sources = data.sources;
     const nativeOnly = data.nativeOnly === true;
-    select("#service-grid").dataset.nativeOnly = nativeOnly;
-    for (const [name, card] of activeCards) {
-      card.hidden = nativeOnly && name === "web";
-      if (!card.hidden) renderService(card, sources[name]);
-    }
+    renderServices(data, nativeOnly);
     select("#relay").hidden = nativeOnly;
-    if (!nativeOnly) renderRelay(sources.relay);
-    select("#sources").hidden = nativeOnly;
-    if (nativeOnly) select("#native-source").checked = true;
+    if (!nativeOnly) renderRelay(data.sources.relay);
     for (const element of document.querySelectorAll("[data-web-history]")) element.hidden = nativeOnly;
     select("#copy").hidden = nativeOnly && !globalThis.isSecureContext;
     renderHistory(data.history, nativeOnly);

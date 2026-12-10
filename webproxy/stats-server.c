@@ -1,5 +1,6 @@
 /* Standalone dashboard for loopback MTProxy and WEB relay statistics. */
 #include "mongoose.h"
+#include "stats-discovery.h"
 
 #include <ctype.h>
 #include <inttypes.h>
@@ -16,7 +17,6 @@
 #define CLIENT_LIMIT 16
 #define HISTORY_HOURS 24
 #define SAMPLE_MS 30000
-#define SOURCE_COUNT 3
 
 enum source_id { NATIVE, WEB, RELAY };
 static const char *const sources[] = {"native", "web", "relay"};
@@ -60,11 +60,23 @@ struct value {
 struct report {
   struct mg_connection *connection;
   uint64_t deadline;
-  int port;
+  int port, proxy_pid;
   bool relay, finished;
   const char *error;
   struct mg_str raw;
   struct value values[COUNT];
+};
+
+struct native_instance {
+  struct native_proxy proxy;
+  struct report *reports;
+  size_t count;
+  struct report unavailable;
+};
+
+struct native_total {
+  uint64_t connections;
+  size_t reporting;
 };
 
 struct history {
@@ -81,7 +93,10 @@ static const struct asset_type {
 
 struct dashboard {
   struct mg_mgr mgr;
-  struct report reports[SOURCE_COUNT];
+  struct report web, relay;
+  struct native_instance *native;
+  size_t native_count;
+  const char *native_error;
   struct mg_str assets[sizeof(asset_types) / sizeof(*asset_types)];
   struct history history[HISTORY_HOURS][2];
   char key[KEY_SIZE + 1], db_path[PATH_MAX];
@@ -237,6 +252,14 @@ static bool parse_report(struct report *report, struct mg_str body) {
   return values[ACTIVE].rank && values[PID].rank;
 }
 
+static bool report_from_proxy(const struct report *report, int expected_pid) {
+  if (!expected_pid) return true;
+  uint64_t pid = report->values[PID].number;
+  uint64_t supervisor = report->values[SUPERVISOR].number;
+  return pid == (uint64_t) expected_pid || supervisor == (uint64_t) expected_pid ||
+         (!supervisor && pid && pid <= INT_MAX && native_proxy_parent((int) pid) == expected_pid);
+}
+
 static void probe_event(struct mg_connection *connection, int event, void *data) {
   struct report *report = connection->fn_data;
   if (event == MG_EV_CONNECT) {
@@ -250,7 +273,7 @@ static void probe_event(struct mg_connection *connection, int event, void *data)
     report->finished = true;
     if (mg_http_status(response) == 200 && response->body.len <= REPORT_LIMIT &&
         (!length_header || (decimal(trim(*length_header), &length) && length == response->body.len)) &&
-        parse_report(report, response->body)) {
+        parse_report(report, response->body) && report_from_proxy(report, report->proxy_pid)) {
       report->raw = mg_strdup(response->body);
       if (report->raw.buf) report->error = NULL;
     }
@@ -264,32 +287,147 @@ static void probe_event(struct mg_connection *connection, int event, void *data)
   }
 }
 
-static void start_sample(struct dashboard *app, uint64_t now) {
-  int web_port = app->native_only ? 0 : app->env_path ? web_port_from_env(app->env_path) : app->web_port;
-  const int ports[] = {app->native_port, web_port, app->native_only ? 0 : app->relay_port};
-  app->sampling = true;
-  for (unsigned i = 0; i < SOURCE_COUNT; i++) {
-    struct report *report = &app->reports[i];
-    free((void *) report->raw.buf);
-    *report = (struct report) {.port = ports[i], .relay = i == RELAY, .deadline = now + 1500};
-    if (i == NATIVE && ports[i] && ports[i] == web_port) {
-      report->error = "port_conflict";
-    } else if (ports[i] <= 0) {
-      report->error = ports[i] < 0 ? "configuration" : "unconfigured";
-    } else {
-      char url[64];
-      snprintf(url, sizeof(url), "http://127.0.0.1:%d", ports[i]);
-      report->error = "offline";
-      report->connection = mg_http_connect(&app->mgr, url, probe_event, report);
-    }
+static void start_report(struct dashboard *app, struct report *report, int port, int pid,
+                         bool relay, uint64_t now) {
+  free((void *) report->raw.buf);
+  *report = (struct report) {.port = port, .proxy_pid = pid, .relay = relay, .deadline = now + 1500};
+  if (port <= 0) {
+    report->error = port < 0 ? "configuration" : "unconfigured";
+    return;
   }
+  char url[64];
+  snprintf(url, sizeof(url), "http://127.0.0.1:%d", port);
+  report->error = "offline";
+  report->connection = mg_http_connect(&app->mgr, url, probe_event, report);
 }
 
-static bool write_sample(sqlite3 *db, const struct value *values, int source, time_t hour) {
-  if (!values[CLIENTS].rank ||
-      (values[SAMPLED].rank && values[SAMPLED].number < values[RUNNING].number)) return true;
-  uint64_t count = values[CLIENTS].number;
-  if (count > INT_MAX) return true;
+static void free_instance(struct native_instance *instance) {
+  for (size_t j = 0; j < instance->count; j++) free((void *) instance->reports[j].raw.buf);
+  free(instance->reports);
+}
+
+static void clear_native(struct dashboard *app) {
+  for (size_t i = 0; i < app->native_count; i++) free_instance(&app->native[i]);
+  free(app->native);
+  app->native = NULL;
+  app->native_count = 0;
+}
+
+static void start_native_reports(struct dashboard *app, int web_port, uint64_t now) {
+  clear_native(app);
+  struct native_proxy *proxies = NULL;
+  size_t count = 0;
+  bool discovered = discover_native_proxies(&proxies, &count);
+  struct native_proxy pinned = {.stats_first = app->native_port, .stats_last = app->native_port};
+  if (app->native_port) {
+    for (size_t i = 0; i < count; i++) {
+      if (proxies[i].stats_first == app->native_port && proxies[i].stats_last == app->native_port) {
+        pinned = proxies[i];
+        pinned.pid = 0;
+        break;
+      }
+    }
+  }
+  size_t capacity = app->native_port ? 1 : count;
+  app->native_error = discovered ? "no_native" : "discovery";
+  if (capacity) app->native = calloc(capacity, sizeof(*app->native));
+  if (!app->native) {
+    if (capacity) app->native_error = "discovery";
+    free(proxies);
+    return;
+  }
+
+  bool listeners[65536] = {0};
+  bool checked_listeners = false, read_listeners = false;
+  for (size_t i = 0; i < capacity; i++) {
+    const struct native_proxy *proxy = app->native_port ? &pinned : &proxies[i];
+    unsigned first = proxy->stats_first, last = proxy->stats_last;
+    if (!app->native_port && first && first == last && (int) first == web_port) continue;
+    struct native_instance *instance = &app->native[app->native_count++];
+    instance->proxy = *proxy;
+    instance->unavailable.error = "unconfigured";
+    if (!first) continue;
+    if (app->native_port == web_port && app->native_port) {
+      instance->unavailable.port = app->native_port;
+      instance->unavailable.error = "port_conflict";
+      continue;
+    }
+    bool ranged = first != last;
+    if (ranged && !checked_listeners) {
+      read_listeners = read_loopback_listeners(listeners);
+      checked_listeners = true;
+    }
+    size_t matches = 0;
+    for (unsigned port = first; port <= last; port++) {
+      if ((int) port != web_port && (!ranged || listeners[port])) matches++;
+    }
+    instance->unavailable.error = ranged && !read_listeners ? "discovery" : "offline";
+    if (!matches) continue;
+    instance->reports = calloc(matches, sizeof(*instance->reports));
+    if (!instance->reports) continue;
+    for (unsigned port = first; port <= last; port++) {
+      if ((int) port != web_port && (!ranged || listeners[port])) {
+        start_report(app, &instance->reports[instance->count++], (int) port, proxy->pid, false, now);
+      }
+    }
+  }
+  free(proxies);
+}
+
+static void remove_web_instance(struct dashboard *app) {
+  if (app->web.error || app->native_port) return;
+  size_t kept = 0;
+  for (size_t i = 0; i < app->native_count; i++) {
+    struct native_instance *instance = &app->native[i];
+    if (report_from_proxy(&app->web, instance->proxy.pid)) {
+      free_instance(instance);
+    } else {
+      app->native[kept++] = *instance;
+    }
+  }
+  app->native_count = kept;
+}
+
+static const struct report *native_report(const struct native_instance *instance) {
+  for (size_t j = 0; j < instance->count; j++) {
+    if (!instance->reports[j].error) return &instance->reports[j];
+  }
+  if (instance->count == 1 && instance->proxy.stats_first == instance->proxy.stats_last) {
+    return &instance->reports[0];
+  }
+  return &instance->unavailable;
+}
+
+static bool client_count(const struct report *report, uint64_t *count) {
+  const struct value *values = report->values;
+  if (report->error || !values[CLIENTS].rank || values[CLIENTS].number > INT_MAX ||
+      (values[SAMPLED].rank && values[SAMPLED].number < values[RUNNING].number)) return false;
+  *count = values[CLIENTS].number;
+  return true;
+}
+
+static struct native_total total_native(const struct dashboard *app) {
+  struct native_total total = {0};
+  for (size_t i = 0; i < app->native_count; i++) {
+    uint64_t count;
+    if (client_count(native_report(&app->native[i]), &count) && count <= UINT64_MAX - total.connections) {
+      total.connections += count;
+      total.reporting++;
+    }
+  }
+  return total;
+}
+
+static void start_sample(struct dashboard *app, uint64_t now) {
+  int web_port = app->native_only ? 0 : app->env_path ? web_port_from_env(app->env_path) : app->web_port;
+  app->sampling = true;
+  start_report(app, &app->web, web_port, 0, false, now);
+  start_report(app, &app->relay, app->native_only ? 0 : app->relay_port, 0, true, now);
+  start_native_reports(app, web_port, now);
+}
+
+static bool write_sample(sqlite3 *db, uint64_t count, int source, time_t hour) {
+  if (count > INT64_MAX) return true;
   sqlite3_stmt *statement = NULL;
   const char *sql = "INSERT INTO hourly_connections VALUES (?, ?, 1, ?, ?) "
                     "ON CONFLICT(hour, source) DO UPDATE SET samples = samples + 1, "
@@ -326,7 +464,7 @@ static bool read_history(sqlite3 *db, time_t hour, struct history result[HISTORY
   return status == SQLITE_DONE;
 }
 
-static void save_history(struct dashboard *app, time_t hour) {
+static void save_history(struct dashboard *app, time_t hour, struct native_total native) {
   sqlite3 *db = NULL;
   struct history result[HISTORY_HOURS][2] = {0};
   const char *create = "CREATE TABLE IF NOT EXISTS hourly_connections (hour INTEGER NOT NULL, source TEXT NOT NULL, "
@@ -337,10 +475,11 @@ static void save_history(struct dashboard *app, time_t hour) {
             sqlite3_busy_timeout(db, 200) == SQLITE_OK &&
             sqlite3_exec(db, create, NULL, NULL, NULL) == SQLITE_OK &&
             sqlite3_exec(db, "BEGIN", NULL, NULL, NULL) == SQLITE_OK;
-  for (unsigned i = NATIVE; ok && i <= WEB; i++) {
-    struct report *report = &app->reports[i];
-    if (!report->error) ok = write_sample(db, report->values, (int) i, hour);
+  if (ok && native.reporting && native.reporting == app->native_count) {
+    ok = write_sample(db, native.connections, NATIVE, hour);
   }
+  uint64_t web;
+  if (ok && client_count(&app->web, &web)) ok = write_sample(db, web, WEB, hour);
   if (ok && sqlite3_exec(db, prune, NULL, NULL, NULL) == SQLITE_OK &&
       read_history(db, hour, result) && sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK) {
     memcpy(app->history, result, sizeof(result));
@@ -383,34 +522,62 @@ static void write_json_string(FILE *out, struct mg_str text) {
   fputc('"', out);
 }
 
-static void serialize(struct dashboard *app, time_t sampled) {
+static void write_report(FILE *out, const struct report *report) {
+  if (report->error) {
+    fprintf(out, "\"available\":false,\"reason\":\"%s\"", report->error);
+    return;
+  }
+  fputs("\"available\":true,\"values\":{", out);
+  bool comma = false;
+  for (unsigned j = 0; j < sizeof(counter_keys) / sizeof(*counter_keys); j++) {
+    if (report->values[j].rank) {
+      fprintf(out, "%s\"%s\":%" PRIu64, comma ? "," : "", counter_keys[j], report->values[j].number);
+      comma = true;
+    }
+  }
+  fputs("},\"raw\":", out);
+  write_json_string(out, report->raw);
+}
+
+static void serialize(struct dashboard *app, time_t sampled, struct native_total native) {
   char *json = NULL;
   size_t length = 0;
   FILE *out = open_memstream(&json, &length);
   if (!out) return;
   char iso[32];
   utc_time(sampled, iso);
-  fprintf(out, "{\"sampledAt\":\"%s\",\"nativeOnly\":%s,\"sources\":{", iso, app->native_only ? "true" : "false");
-  for (unsigned i = 0; i < SOURCE_COUNT; i++) {
-    struct report *report = &app->reports[i];
-    fprintf(out, "%s\"%s\":{", i ? "," : "", sources[i]);
-    if (report->error) {
-      fprintf(out, "\"available\":false,\"reason\":\"%s\"}", report->error);
-    } else {
-      fputs("\"available\":true,\"values\":{", out);
-      bool comma = false;
-      for (unsigned j = 0; j < sizeof(counter_keys) / sizeof(*counter_keys); j++) {
-        if (report->values[j].rank) {
-          fprintf(out, "%s\"%s\":%" PRIu64, comma ? "," : "", counter_keys[j], report->values[j].number);
-          comma = true;
-        }
-      }
-      fputs("},\"raw\":", out);
-      write_json_string(out, report->raw);
-      fputc('}', out);
-    }
+  fprintf(out, "{\"sampledAt\":\"%s\",\"nativeOnly\":%s,\"sources\":{\"native\":{",
+          iso, app->native_only ? "true" : "false");
+
+  if (app->native_count == 1) {
+    write_report(out, native_report(&app->native[0]));
+  } else if (native.reporting) {
+    fprintf(out, "\"available\":true,\"values\":{\"clientConnections\":%" PRIu64 "}", native.connections);
+  } else {
+    fprintf(out, "\"available\":false,\"reason\":\"%s\"", app->native_count ? "offline" : app->native_error);
   }
-  fputs("},\"history\":", out);
+  fputs("},\"web\":{", out);
+  write_report(out, &app->web);
+  fputs("},\"relay\":{", out);
+  write_report(out, &app->relay);
+  fprintf(out, "}},\"nativeSummary\":{\"reporting\":%zu,\"count\":%zu", native.reporting, app->native_count);
+  if (native.reporting) fprintf(out, ",\"clientConnections\":%" PRIu64, native.connections);
+  fputs("},\"nativeInstances\":[", out);
+  for (size_t i = 0; i < app->native_count; i++) {
+    const struct native_instance *instance = &app->native[i];
+    const struct report *report = native_report(instance);
+    int port = report->port ? report->port :
+               instance->proxy.stats_first == instance->proxy.stats_last ? instance->proxy.stats_first : 0;
+    int pid = instance->proxy.pid ? instance->proxy.pid : report->proxy_pid;
+    fprintf(out, "%s{\"pid\":%d,\"statsPort\":%d,\"clientPorts\":[", i ? "," : "", pid, port);
+    for (size_t j = 0; j < instance->proxy.client_port_count; j++) {
+      fprintf(out, "%s%u", j ? "," : "", (unsigned) instance->proxy.client_ports[j]);
+    }
+    fputs("],", out);
+    write_report(out, report);
+    fputc('}', out);
+  }
+  fputs("],\"history\":", out);
   if (app->history_available) {
     fputc('[', out);
     for (int i = 0; i < HISTORY_HOURS; i++) {
@@ -527,28 +694,35 @@ static void client_event(struct mg_connection *c, int event, void *data) {
   memcpy(c->data, &state, sizeof(state));
 }
 
+static bool report_pending(struct report *report, uint64_t now) {
+  if (!report->connection) return false;
+  if (now >= report->deadline) {
+    report->finished = true;
+    report->connection->is_closing = 1;
+  }
+  return true;
+}
+
 static void poll_stats(struct dashboard *app) {
   uint64_t now = mg_millis();
   if (!app->sampling && *app->db_path && now >= app->next_history) start_sample(app, now);
   if (!app->sampling) return;
-  bool pending = false;
-  for (unsigned i = 0; i < SOURCE_COUNT; i++) {
-    struct report *report = &app->reports[i];
-    if (!report->connection) continue;
-    pending = true;
-    if (now >= report->deadline) {
-      report->finished = true;
-      report->connection->is_closing = 1;
-    }
+  bool pending = report_pending(&app->web, now);
+  pending |= report_pending(&app->relay, now);
+  for (size_t i = 0; i < app->native_count; i++) {
+    struct native_instance *instance = &app->native[i];
+    for (size_t j = 0; j < instance->count; j++) pending |= report_pending(&instance->reports[j], now);
   }
   if (pending) return;
 
+  remove_web_instance(app);
+  struct native_total native = total_native(app);
   time_t sampled = time(NULL);
   if (*app->db_path && now >= app->next_history) {
-    save_history(app, sampled / 3600);
+    save_history(app, sampled / 3600, native);
     app->next_history = now + SAMPLE_MS;
   }
-  serialize(app, sampled);
+  serialize(app, sampled, native);
   app->sampling = false;
   app->cache_until = now + 2000;
   for (struct mg_connection *c = app->mgr.conns; c; c = c->next) {
@@ -591,7 +765,9 @@ int main(int argc, char **argv) {
     mg_mgr_poll(&app.mgr, 100);
   }
   mg_mgr_free(&app.mgr);
-  for (unsigned i = 0; i < SOURCE_COUNT; i++) free((void *) app.reports[i].raw.buf);
+  clear_native(&app);
+  free((void *) app.web.raw.buf);
+  free((void *) app.relay.raw.buf);
   for (size_t i = 0; i < sizeof(asset_types) / sizeof(*asset_types); i++) free((void *) app.assets[i].buf);
   free(app.json);
   return listening ? EXIT_SUCCESS : EXIT_FAILURE;

@@ -62,14 +62,14 @@ Also feel free to check out other options using `mtproto-proxy --help`.
 
 ## Browser statistics over HTTP
 
-Start native MTProxy with `--http-stats`. The dashboard installer uses Python 3.10 or later and systemd. It builds the dashboard server in C using the `libsqlite3-dev` package. From the checkout, use the native proxy's `-p` port.
+Start native MTProxy with `--http-stats`. The dashboard installer uses Python 3.10 or later and systemd. It builds the dashboard server in C using the `libsqlite3-dev` package. From the checkout, enable automatic discovery of native proxy processes and their client and statistics ports.
 
 ```bash
 sudo apt-get install -y libsqlite3-dev
-sudo python3 webproxy/webproxyctl.py stats enable --native-port 8888
+sudo python3 webproxy/webproxyctl.py stats enable
 ```
 
-With a native-only installation, open the printed `http://SERVER_IPV4:8080/stats/<key>/` link. The command detects the IPv4 address and samples the native proxy every 30 seconds. With WEB installed it configures the dashboard on the existing HTTPS domain. The native `/stats` listener stays on loopback.
+With a native-only installation, open the printed `http://SERVER_IPV4:8080/stats/<key>/` link. The command detects the IPv4 address and samples the native proxy every 30 seconds. With WEB installed it configures the dashboard on the existing HTTPS domain. Each discovered instance has its own card and raw statistics. Native history records the total when every discovered instance reports a complete sample. The native `/stats` listeners stay on loopback. Pass `--native-port` only to pin a single stats port.
 
 Use `stats enable-http` to run the independent HTTP dashboard on a server with WEB installed. Use its `--port` option to change the dashboard port or `--ip` to override IPv4 detection. If public detection is unavailable, the command uses the last configured address or the local IPv4 address. Allow inbound TCP to the dashboard port in your firewall if required. The dashboard URL key and statistics travel in cleartext over HTTP.
 

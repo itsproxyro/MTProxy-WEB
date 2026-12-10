@@ -12,11 +12,14 @@ RELAY_OBJECTS = $(addprefix $(OBJECT_DIR)/,auth.o config.o http.o state.o mongoo
 all: $(OUT)
 stats: $(STATS_OUT)
 
-$(STATS_OUT): $(OBJECT_DIR)/stats-server.o $(OBJECT_DIR)/mongoose.o
+$(STATS_OUT): $(OBJECT_DIR)/stats-server.o $(OBJECT_DIR)/stats-discovery.o $(OBJECT_DIR)/mongoose.o
 	$(CC) $(LDFLAGS) -o $@ $^ -lcrypto $(SQLITE_LIBS)
 
 $(OBJECT_DIR)/stats-server.o: ../stats-server.c vendor/mongoose.h Makefile | $(OBJECT_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(RELAY_CFLAGS) -Ivendor -MMD -MP -c $< -o $@
+
+$(OBJECT_DIR)/stats-discovery.o: ../stats-discovery.c ../stats-discovery.h Makefile | $(OBJECT_DIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(RELAY_CFLAGS) -MMD -MP -c $< -o $@
 
 $(OUT): $(RELAY_OBJECTS)
 	$(CC) $(LDFLAGS) -o $@ $^ -lcrypto
@@ -36,4 +39,4 @@ $(OBJECT_DIR)/%.o: %.c relay.h vendor/mongoose.h Makefile | $(OBJECT_DIR)
 $(OBJECT_DIR)/mongoose.o: vendor/mongoose.c vendor/mongoose.h Makefile | $(OBJECT_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -MMD -MP -c $< -o $@
 
--include $(RELAY_OBJECTS:.o=.d) $(OBJECT_DIR)/stats-server.d
+-include $(RELAY_OBJECTS:.o=.d) $(OBJECT_DIR)/stats-server.d $(OBJECT_DIR)/stats-discovery.d

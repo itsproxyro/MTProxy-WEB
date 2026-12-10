@@ -92,15 +92,15 @@ sudo /opt/mtproxy-web/bin/webproxyctl.py link
 
 For a native-only dashboard on an IPv4 address over HTTP, see [Browser statistics over HTTP](../README.md#browser-statistics-over-http).
 
-After starting or upgrading WEB, enable the dashboard from the checkout. The dashboard server is written in C and uses SQLite for its hourly history. The native port is the value of `-p` on your native MTProxy command. Start that process with `--http-stats`.
+After starting or upgrading WEB, enable the dashboard from the checkout. The dashboard server is written in C and uses SQLite for its hourly history. Native proxy instances are discovered automatically. Start each instance with `--http-stats` and its own `-p` port to collect metrics. Use `--native-port` to pin a single listener.
 
 ```bash
 sudo apt-get install -y libsqlite3-dev
-sudo python3 webproxy/webproxyctl.py stats enable --native-port 8888
+sudo python3 webproxy/webproxyctl.py stats enable
 sudo /opt/mtproxy-web/bin/webproxyctl.py stats link
 ```
 
-The dashboard highlights `active_client_connections` for the native proxy and WEB backend. This counts open TCP connections on each proxy's client listeners, including across workers. A Telegram client can hold more than one connection. Hourly averages and sampled peaks cover the current UTC hour and the previous 23 hours, using samples collected every 30 seconds even when the dashboard is closed. Blank values indicate missing samples. An incomplete worker snapshot is skipped for the hourly series. The dashboard also includes relay counters and the original outputs with search, copy, and text download. Caddy serves the dashboard over HTTPS. The dashboard reads both stats listeners and the relay admin endpoint on loopback.
+The dashboard highlights `active_client_connections` for the native proxy and WEB backend. This counts open TCP connections on each proxy's client listeners, including across workers. A Telegram client can hold more than one connection. Hourly averages and sampled peaks cover the current UTC hour and the previous 23 hours, using samples collected every 30 seconds even when the dashboard is closed. Blank values indicate missing samples. An incomplete worker snapshot is skipped for the hourly series. The dashboard also includes relay counters and the original outputs with search, copy, and text download. Caddy serves the dashboard over HTTPS. The dashboard reads the discovered stats listeners and the relay admin endpoint on loopback. It shows a card and raw report for each native instance and records the total for complete samples.
 
 To also open the dashboard directly at the server's public IPv4, pass `--ip PUBLIC_IPV4` to `stats enable`. This adds an HTTPS site on TCP 443 and asks Let's Encrypt for a short-lived IP certificate using TCP 80. Use Caddy 2.11 or newer. To let the command update a distro-packaged Caddy through its signed APT repository when needed, pass `--update-caddy`. The domain URL also works while the IP certificate is being issued.
 
