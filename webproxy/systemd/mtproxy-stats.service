@@ -1,0 +1,24 @@
+[Unit]
+Description=Standalone MTProxy statistics dashboard over HTTP
+After=network.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=mtproxy-stats
+StateDirectoryMode=0700
+LoadCredential=dashboard.key:/etc/mtproxy-stats/dashboard.key
+ExecStart=/opt/mtproxy-stats/bin/mtproxy-stats --config /etc/mtproxy-stats/dashboard.json --assets /opt/mtproxy-stats/stats
+Restart=on-failure
+RestartSec=2s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

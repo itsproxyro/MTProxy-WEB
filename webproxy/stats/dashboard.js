@@ -14,6 +14,8 @@ const missing = {
   unconfigured: "A statistics port is required for this service.",
   offline: "The configured statistics port is not responding.",
   invalid: "The service returned an unrecognized statistics response.",
+  configuration: "The WEB backend stats port could not be loaded.",
+  port_conflict: "This port belongs to the WEB backend. Set the native stats port to the native proxy's -p port.",
 };
 let sources = {};
 let updating = false;
@@ -67,46 +69,66 @@ function entries(container, rows) {
   }));
 }
 
-function markStatus(card, source, hasFailures = false) {
+function markStatus(card, source, warning = "") {
   const badge = card.querySelector(".badge");
-  badge.dataset.state = source?.available && !hasFailures ? "ok" : "warning";
-  badge.textContent = source?.available ? (hasFailures ? "Online · errors recorded" : "Online") : "Unavailable";
+  badge.dataset.state = source?.available && !warning ? "ok" : "warning";
+  badge.textContent = source?.available ? warning || "Online" : "Unavailable";
 }
 
 function renderService(card, source) {
   const ok = source?.available;
   const info = source?.values ?? {};
-  markStatus(card, source, info.connectionFailures > 0);
+  const partial = info.workersSampled < info.workersRunning;
+  let warning = "";
+  if (info.workers && info.workersRunning === 0) warning = "No workers running";
+  else if (partial) warning = "Waiting for worker samples";
+  else if (info.workersRunning < info.workers) warning = "Worker restarting";
+  else if (info.connectionFailures > 0) warning = "Online · errors recorded";
+  markStatus(card, source, warning);
   card.querySelector(".summary").hidden = !ok;
   const message = card.querySelector(".service-message");
-  message.hidden = Boolean(ok);
-  message.textContent = missing[source?.reason] || "Waiting for the first sample.";
+  const count = info.clientConnections;
+  message.hidden = Boolean(ok && count !== undefined);
+  message.textContent = ok ? "This proxy did not report an active client connection count."
+    : missing[source?.reason] || "Waiting for the first sample.";
   if (!ok) return;
 
-  card.querySelector(".client-metric dd").textContent = format(info.clientConnections);
-  entries(card.querySelector(".metrics"), [
+  card.querySelector(".client-metric dd").textContent = partial ? "—" : format(count);
+  const details = [
+    ["Active TCP connections", format(info.active)],
+    ["Active inbound TCP connections", format(info.incoming)],
+    ["Active outbound TCP connections", format(info.outgoing)],
     ["Ready upstream connections", format(info.ready)],
-    ["Uptime", duration(info.uptime)],
-    ["Resident memory", bytes(info.memory)],
+    [info.workers ? "Stats process uptime" : "Uptime", duration(info.uptime)],
+    [info.workers ? "Stats process resident memory" : "Resident memory", bytes(info.memory)],
     ["Connection failures", format(info.connectionFailures)],
-    ["Process ID", format(info.pid)],
+    [info.workers ? "Stats process ID" : "Process ID", format(info.pid)],
     ["TCP received ↓", bytes(info.rxBytes)], ["TCP sent ↑", bytes(info.txBytes)],
-  ]);
+  ];
+  if (info.workers) {
+    details.push(["Supervisor process ID", format(info.supervisorPid)],
+      ["Workers running", format(info.workersRunning) + " / " + format(info.workers)]);
+    if (info.workersSampled !== undefined) {
+      details.push(["Workers sampled", format(info.workersSampled)]);
+    }
+  }
+  entries(card.querySelector(".metrics"), details);
 }
 
-function renderHistory(history) {
+function renderHistory(history, nativeOnly) {
   const status = select("#history-status");
   const table = select("#history-table");
   status.hidden = Boolean(history);
   table.hidden = !history;
   if (!history) return;
+  const columns = nativeOnly ? ["native"] : ["native", "web"];
   select("#hourly-connections").replaceChildren(...history.map(row => {
     const line = document.createElement("tr");
     const heading = document.createElement("th");
     heading.scope = "row";
     heading.textContent = hour.format(new Date(row.hour));
     line.append(heading);
-    for (const source of ["native", "web"]) {
+    for (const source of columns) {
       for (const metric of ["average", "peak"]) {
         const cell = document.createElement("td");
         const sample = row[source];
@@ -154,13 +176,23 @@ async function refresh() {
     if (!response.ok) throw Error("The statistics request failed.");
     const data = await response.json();
     sources = data.sources;
-    for (const [name, card] of activeCards) renderService(card, sources[name]);
-    renderRelay(sources.relay);
-    renderHistory(data.history);
+    const nativeOnly = data.nativeOnly === true;
+    select("#service-grid").dataset.nativeOnly = nativeOnly;
+    for (const [name, card] of activeCards) {
+      card.hidden = nativeOnly && name === "web";
+      if (!card.hidden) renderService(card, sources[name]);
+    }
+    select("#relay").hidden = nativeOnly;
+    if (!nativeOnly) renderRelay(sources.relay);
+    select("#sources").hidden = nativeOnly;
+    if (nativeOnly) select("#native-source").checked = true;
+    for (const element of document.querySelectorAll("[data-web-history]")) element.hidden = nativeOnly;
+    select("#copy").hidden = nativeOnly && !globalThis.isSecureContext;
+    renderHistory(data.history, nativeOnly);
     renderRaw();
     select("#last-sample").textContent = "Updated at " + time.format(new Date(data.sampledAt));
   } catch (error) {
-    select("#last-sample").textContent = "Could not refresh statistics. Try again.";
+    select("#last-sample").textContent = "Could not refresh statistics. Displayed values may be stale.";
   } finally {
     updating = false;
     button.disabled = false;

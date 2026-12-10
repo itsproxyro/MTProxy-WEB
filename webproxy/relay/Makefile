@@ -1,13 +1,22 @@
 CC ?= cc
 OUT ?= ../build/tproxy-server
 OBJECT_DIR ?= ../build/relay
+STATS_OUT ?= ../build/mtproxy-stats
+SQLITE_LIBS ?= -lsqlite3
 CPPFLAGS += -D_GNU_SOURCE -DMG_TLS=0 -DMG_ENABLE_LOG=0 -DMG_ENABLE_IPV6=1
 CFLAGS ?= -O2 -g
 RELAY_CFLAGS = -std=c11 -Wall -Wextra -Wformat=2 -Wshadow
 RELAY_OBJECTS = $(addprefix $(OBJECT_DIR)/,auth.o config.o http.o state.o mongoose.o)
 
-.PHONY: all
+.PHONY: all stats
 all: $(OUT)
+stats: $(STATS_OUT)
+
+$(STATS_OUT): $(OBJECT_DIR)/stats-server.o $(OBJECT_DIR)/mongoose.o
+	$(CC) $(LDFLAGS) -o $@ $^ -lcrypto $(SQLITE_LIBS)
+
+$(OBJECT_DIR)/stats-server.o: ../stats-server.c vendor/mongoose.h Makefile | $(OBJECT_DIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(RELAY_CFLAGS) -Ivendor -MMD -MP -c $< -o $@
 
 $(OUT): $(RELAY_OBJECTS)
 	$(CC) $(LDFLAGS) -o $@ $^ -lcrypto
@@ -27,4 +36,4 @@ $(OBJECT_DIR)/%.o: %.c relay.h vendor/mongoose.h Makefile | $(OBJECT_DIR)
 $(OBJECT_DIR)/mongoose.o: vendor/mongoose.c vendor/mongoose.h Makefile | $(OBJECT_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -MMD -MP -c $< -o $@
 
--include $(RELAY_OBJECTS:.o=.d)
+-include $(RELAY_OBJECTS:.o=.d) $(OBJECT_DIR)/stats-server.d

@@ -1,0 +1,598 @@
+/* Standalone dashboard for loopback MTProxy and WEB relay statistics. */
+#include "mongoose.h"
+
+#include <ctype.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <locale.h>
+#include <openssl/crypto.h>
+#include <signal.h>
+#include <sqlite3.h>
+#include <wchar.h>
+
+#define KEY_SIZE 43
+#define REPORT_LIMIT (2 * 1024 * 1024)
+#define REQUEST_LIMIT 8192
+#define CLIENT_LIMIT 16
+#define HISTORY_HOURS 24
+#define SAMPLE_MS 30000
+#define SOURCE_COUNT 3
+
+enum source_id { NATIVE, WEB, RELAY };
+static const char *const sources[] = {"native", "web", "relay"};
+
+enum counter {
+  PID, ACTIVE, INCOMING, OUTGOING, READY, FAILURES, UPTIME, MEMORY, WORKERS,
+  RUNNING, SAMPLED, SUPERVISOR, RX, TX, CLIENTS, SESSIONS, STREAMS,
+  SPECIAL_LIMIT, SPECIAL, HTTP, COUNT
+};
+
+static const char *const counter_keys[] = {
+  "pid", "active", "incoming", "outgoing", "ready", "connectionFailures",
+  "uptime", "memory", "workers", "workersRunning", "workersSampled",
+  "supervisorPid", "rxBytes", "txBytes", "clientConnections", "sessions", "streams"
+};
+
+static const char *const proxy_counters[COUNT][3] = {
+  [PID] = {"pid"}, [ACTIVE] = {"total_connections", "active_connections"},
+  [INCOMING] = {"active_inbound_connections", "inbound_connections"},
+  [OUTGOING] = {"total_active_outbound_connections", "active_outbound_connections", "outbound_connections"},
+  [READY] = {"total_ready_outbound_connections", "ready_outbound_connections"},
+  [FAILURES] = {"total_connect_failures"}, [UPTIME] = {"uptime"}, [MEMORY] = {"vmrss_bytes"},
+  [WORKERS] = {"workers"}, [RUNNING] = {"workers_running"}, [SAMPLED] = {"workers_sampled"},
+  [SUPERVISOR] = {"supervisor_pid"}, [RX] = {"tcp_readv_bytes"}, [TX] = {"tcp_writev_bytes"},
+  [CLIENTS] = {"active_client_connections"}, [SPECIAL] = {"total_special_connections"},
+  [SPECIAL_LIMIT] = {"total_max_special_connections"}, [HTTP] = {"http_connections"}
+};
+
+static const char *const relay_counters[COUNT][3] = {
+  [SESSIONS] = {"tproxy_sessions_active", "tproxy_sessions_live"},
+  [STREAMS] = {"tproxy_streams_active", "tproxy_streams_live"},
+  [RX] = {"tproxy_bytes_up_total", "tproxy_bytes_up"},
+  [TX] = {"tproxy_bytes_down_total", "tproxy_bytes_down"}
+};
+
+struct value {
+  uint64_t number;
+  unsigned rank;
+};
+
+struct report {
+  struct mg_connection *connection;
+  uint64_t deadline;
+  int port;
+  bool relay, finished;
+  const char *error;
+  struct mg_str raw;
+  struct value values[COUNT];
+};
+
+struct history {
+  sqlite3_int64 samples, total, peak;
+};
+
+static const struct asset_type {
+  const char *route, *file, *mime;
+} asset_types[] = {
+  {"", "index.html", "text/html; charset=utf-8"},
+  {"dashboard.css", "dashboard.css", "text/css; charset=utf-8"},
+  {"dashboard.js", "dashboard.js", "text/javascript; charset=utf-8"}
+};
+
+struct dashboard {
+  struct mg_mgr mgr;
+  struct report reports[SOURCE_COUNT];
+  struct mg_str assets[sizeof(asset_types) / sizeof(*asset_types)];
+  struct history history[HISTORY_HOURS][2];
+  char key[KEY_SIZE + 1], db_path[PATH_MAX];
+  const char *env_path;
+  char *json;
+  size_t json_len;
+  int port, native_port, web_port, relay_port;
+  int clients;
+  bool native_only, sampling, history_available;
+  time_t current_hour;
+  uint64_t cache_until, next_history;
+};
+
+struct client_request {
+  uint64_t deadline;
+  bool waiting, head;
+};
+
+_Static_assert(sizeof(struct client_request) <= MG_DATA_SIZE, "HTTP client state too large");
+
+static volatile sig_atomic_t stopping;
+
+static void stop_server(int signal_number) {
+  (void) signal_number;
+  stopping = 1;
+}
+
+static bool equal(struct mg_str value, const char *text) {
+  return mg_strcmp(value, mg_str(text)) == 0;
+}
+
+static struct mg_str trim(struct mg_str value) {
+  while (value.len && isspace((unsigned char) value.buf[0])) {
+    value.buf++;
+    value.len--;
+  }
+  while (value.len && isspace((unsigned char) value.buf[value.len - 1])) value.len--;
+  return value;
+}
+
+static bool decimal(struct mg_str text, uint64_t *number) {
+  *number = 0;
+  if (text.len == 0 || text.len > 20) return false;
+  for (size_t i = 0; i < text.len; i++) {
+    unsigned digit = (unsigned char) text.buf[i] - '0';
+    if (digit > 9 || *number > (UINT64_MAX - digit) / 10) return false;
+    *number = *number * 10 + digit;
+  }
+  return true;
+}
+
+static int read_port(struct mg_str value) {
+  uint64_t port;
+  if (equal(value, "null") || !value.len) return 0;
+  return decimal(value, &port) && port > 0 && port <= 65535 ? (int) port : -1;
+}
+
+static struct mg_str read_file(const char *dir, const char *name) {
+  char path[PATH_MAX];
+  int size = snprintf(path, sizeof(path), "%s/%s", dir, name);
+  if (size < 0 || (size_t) size >= sizeof(path)) return mg_str_n(NULL, 0);
+  return mg_file_read(&mg_fs_posix, path);
+}
+
+static bool load_config(struct dashboard *app, const char *config_path, const char *assets) {
+  struct mg_str config = mg_file_read(&mg_fs_posix, config_path);
+  if (!config.buf) return false;
+  app->port = read_port(mg_json_get_tok(config, "$.listen_port"));
+  app->native_port = read_port(mg_json_get_tok(config, "$.native_port"));
+  app->web_port = read_port(mg_json_get_tok(config, "$.web_port"));
+  app->relay_port = read_port(mg_json_get_tok(config, "$.relay_port"));
+  mg_json_get_bool(config, "$.standalone_http", &app->native_only);
+  free((void *) config.buf);
+  if (app->port <= 0 || app->native_port < 0 || app->web_port < 0 || app->relay_port < 0) return false;
+  const char *credentials = getenv("CREDENTIALS_DIRECTORY");
+  if (!credentials) return false;
+  struct mg_str key_file = read_file(credentials, "dashboard.key");
+  struct mg_str key = trim(key_file);
+  bool valid = key.len == KEY_SIZE;
+  for (size_t i = 0; valid && i < key.len; i++) {
+    char ch = key.buf[i];
+    valid = ((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') ||
+             (ch >= 'A' && ch <= 'Z') || ch == '-' || ch == '_');
+  }
+  if (valid) memcpy(app->key, key.buf, KEY_SIZE);
+  free((void *) key_file.buf);
+  if (!valid) return false;
+  for (size_t i = 0; i < sizeof(asset_types) / sizeof(*asset_types); i++) {
+    app->assets[i] = read_file(assets, asset_types[i].file);
+    if (!app->assets[i].buf) return false;
+  }
+  return true;
+}
+
+static struct mg_str next_line(struct mg_str *text) {
+  const char *newline = memchr(text->buf, '\n', text->len);
+  size_t length = newline ? (size_t) (newline - text->buf) : text->len;
+  struct mg_str line = mg_str_n(text->buf, length);
+  text->buf += length + (newline != NULL);
+  text->len -= length + (newline != NULL);
+  return line;
+}
+
+static int web_port_from_env(const char *path) {
+  struct mg_str data = mg_file_read(&mg_fs_posix, path);
+  if (!data.buf) return -1;
+  int port = 0;
+  const char prefix[] = "WEB_STATS_PORT=";
+  for (struct mg_str remaining = data; remaining.len;) {
+    struct mg_str line = next_line(&remaining);
+    size_t offset = sizeof(prefix) - 1;
+    if (line.len >= offset && memcmp(line.buf, prefix, offset) == 0) {
+      port = read_port(trim(mg_str_n(line.buf + offset, line.len - offset)));
+    }
+  }
+  free((void *) data.buf);
+  return port;
+}
+
+static bool parse_report(struct report *report, struct mg_str body) {
+  const char *const (*names)[3] = report->relay ? relay_counters : proxy_counters;
+  struct value *values = report->values;
+  for (struct mg_str remaining = body; remaining.len;) {
+    struct mg_str line = trim(next_line(&remaining));
+    size_t key_len = 0;
+    while (key_len < line.len && !isspace((unsigned char) line.buf[key_len])) key_len++;
+    if (key_len == line.len || !key_len || line.buf[0] == '#') continue;
+    struct mg_str key = mg_str_n(line.buf, key_len);
+    uint64_t number;
+    if (!decimal(trim(mg_str_n(line.buf + key_len, line.len - key_len)), &number)) continue;
+    for (unsigned i = 0; i < COUNT; i++) {
+      for (unsigned j = 0; j < 3 && names[i][j]; j++) {
+        if ((!values[i].rank || values[i].rank > j + 1) && equal(key, names[i][j])) {
+          values[i] = (struct value) {number, j + 1};
+          break;
+        }
+      }
+    }
+  }
+  if (report->relay) return values[SESSIONS].rank || values[STREAMS].rank || values[RX].rank || values[TX].rank;
+  if (!values[CLIENTS].rank) {
+    if (values[WORKERS].number) {
+      values[INCOMING].rank = values[RX].rank = values[TX].rank = values[FAILURES].rank = 0;
+    }
+    if (values[SPECIAL_LIMIT].number && values[SPECIAL].rank) {
+      values[CLIENTS] = values[SPECIAL];
+    } else if (!values[SPECIAL_LIMIT].number && !values[WORKERS].number &&
+               values[INCOMING].rank && values[HTTP].rank) {
+      uint64_t inbound = values[INCOMING].number, http = values[HTTP].number;
+      values[CLIENTS] = (struct value) {inbound > http ? inbound - http : 0, 1};
+    }
+  }
+  return values[ACTIVE].rank && values[PID].rank;
+}
+
+static void probe_event(struct mg_connection *connection, int event, void *data) {
+  struct report *report = connection->fn_data;
+  if (event == MG_EV_CONNECT) {
+    mg_printf(connection, "GET %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nConnection: close\r\n\r\n",
+              report->relay ? "/metrics" : "/stats", report->port);
+  } else if (event == MG_EV_HTTP_MSG && !report->finished) {
+    struct mg_http_message *response = data;
+    struct mg_str *length_header = mg_http_get_header(response, "Content-Length");
+    uint64_t length;
+    report->error = "invalid";
+    report->finished = true;
+    if (mg_http_status(response) == 200 && response->body.len <= REPORT_LIMIT &&
+        (!length_header || (decimal(trim(*length_header), &length) && length == response->body.len)) &&
+        parse_report(report, response->body)) {
+      report->raw = mg_strdup(response->body);
+      if (report->raw.buf) report->error = NULL;
+    }
+    connection->is_closing = 1;
+  } else if (event == MG_EV_READ && connection->recv.len > REPORT_LIMIT + REQUEST_LIMIT) {
+    report->finished = true;
+    report->error = "invalid";
+    connection->is_closing = 1;
+  } else if (event == MG_EV_CLOSE) {
+    report->connection = NULL;
+  }
+}
+
+static void start_sample(struct dashboard *app, uint64_t now) {
+  int web_port = app->native_only ? 0 : app->env_path ? web_port_from_env(app->env_path) : app->web_port;
+  const int ports[] = {app->native_port, web_port, app->native_only ? 0 : app->relay_port};
+  app->sampling = true;
+  for (unsigned i = 0; i < SOURCE_COUNT; i++) {
+    struct report *report = &app->reports[i];
+    free((void *) report->raw.buf);
+    *report = (struct report) {.port = ports[i], .relay = i == RELAY, .deadline = now + 1500};
+    if (i == NATIVE && ports[i] && ports[i] == web_port) {
+      report->error = "port_conflict";
+    } else if (ports[i] <= 0) {
+      report->error = ports[i] < 0 ? "configuration" : "unconfigured";
+    } else {
+      char url[64];
+      snprintf(url, sizeof(url), "http://127.0.0.1:%d", ports[i]);
+      report->error = "offline";
+      report->connection = mg_http_connect(&app->mgr, url, probe_event, report);
+    }
+  }
+}
+
+static bool write_sample(sqlite3 *db, const struct value *values, int source, time_t hour) {
+  if (!values[CLIENTS].rank ||
+      (values[SAMPLED].rank && values[SAMPLED].number < values[RUNNING].number)) return true;
+  uint64_t count = values[CLIENTS].number;
+  if (count > INT_MAX) return true;
+  sqlite3_stmt *statement = NULL;
+  const char *sql = "INSERT INTO hourly_connections VALUES (?, ?, 1, ?, ?) "
+                    "ON CONFLICT(hour, source) DO UPDATE SET samples = samples + 1, "
+                    "total = hourly_connections.total + excluded.total, peak = MAX(hourly_connections.peak, excluded.peak)";
+  bool ok = sqlite3_prepare_v2(db, sql, -1, &statement, NULL) == SQLITE_OK &&
+            sqlite3_bind_int64(statement, 1, hour) == SQLITE_OK &&
+            sqlite3_bind_text(statement, 2, sources[source], -1, SQLITE_STATIC) == SQLITE_OK &&
+            sqlite3_bind_int64(statement, 3, (sqlite3_int64) count) == SQLITE_OK &&
+            sqlite3_bind_int64(statement, 4, (sqlite3_int64) count) == SQLITE_OK &&
+            sqlite3_step(statement) == SQLITE_DONE;
+  sqlite3_finalize(statement);
+  return ok;
+}
+
+static bool read_history(sqlite3 *db, time_t hour, struct history result[HISTORY_HOURS][2]) {
+  sqlite3_stmt *statement = NULL;
+  const char *sql = "SELECT hour, source, samples, total, peak FROM hourly_connections WHERE hour BETWEEN ? AND ?";
+  int status = SQLITE_ERROR;
+  if (sqlite3_prepare_v2(db, sql, -1, &statement, NULL) == SQLITE_OK &&
+      sqlite3_bind_int64(statement, 1, hour - HISTORY_HOURS + 1) == SQLITE_OK &&
+      sqlite3_bind_int64(statement, 2, hour) == SQLITE_OK) {
+    while ((status = sqlite3_step(statement)) == SQLITE_ROW) {
+      sqlite3_int64 offset = hour - sqlite3_column_int64(statement, 0);
+      const unsigned char *source = sqlite3_column_text(statement, 1);
+      if (!source || offset < 0 || offset >= HISTORY_HOURS) continue;
+      int i = !strcmp((const char *) source, sources[NATIVE]) ? NATIVE : WEB;
+      if (strcmp((const char *) source, sources[i])) continue;
+      result[offset][i] = (struct history) {
+        sqlite3_column_int64(statement, 2), sqlite3_column_int64(statement, 3), sqlite3_column_int64(statement, 4)
+      };
+    }
+  }
+  sqlite3_finalize(statement);
+  return status == SQLITE_DONE;
+}
+
+static void save_history(struct dashboard *app, time_t hour) {
+  sqlite3 *db = NULL;
+  struct history result[HISTORY_HOURS][2] = {0};
+  const char *create = "CREATE TABLE IF NOT EXISTS hourly_connections (hour INTEGER NOT NULL, source TEXT NOT NULL, "
+                       "samples INTEGER NOT NULL, total INTEGER NOT NULL, peak INTEGER NOT NULL, PRIMARY KEY (hour, source))";
+  char prune[120];
+  snprintf(prune, sizeof(prune), "DELETE FROM hourly_connections WHERE hour < %jd", (intmax_t) (hour - HISTORY_HOURS + 1));
+  bool ok = sqlite3_open(app->db_path, &db) == SQLITE_OK &&
+            sqlite3_busy_timeout(db, 200) == SQLITE_OK &&
+            sqlite3_exec(db, create, NULL, NULL, NULL) == SQLITE_OK &&
+            sqlite3_exec(db, "BEGIN", NULL, NULL, NULL) == SQLITE_OK;
+  for (unsigned i = NATIVE; ok && i <= WEB; i++) {
+    struct report *report = &app->reports[i];
+    if (!report->error) ok = write_sample(db, report->values, (int) i, hour);
+  }
+  if (ok && sqlite3_exec(db, prune, NULL, NULL, NULL) == SQLITE_OK &&
+      read_history(db, hour, result) && sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK) {
+    memcpy(app->history, result, sizeof(result));
+    app->current_hour = hour;
+    app->history_available = true;
+  } else {
+    fprintf(stderr, "Could not save dashboard history: %s\n", db ? sqlite3_errmsg(db) : "out of memory");
+  }
+  sqlite3_close(db);
+}
+
+static void utc_time(time_t when, char value[32]) {
+  struct tm utc;
+  value[0] = '\0';
+  if (gmtime_r(&when, &utc)) strftime(value, 32, "%Y-%m-%dT%H:%M:%SZ", &utc);
+}
+
+static void write_json_string(FILE *out, struct mg_str text) {
+  fputc('"', out);
+  for (size_t i = 0; i < text.len;) {
+    unsigned char c = text.buf[i];
+    if (c < 32 || c == '"' || c == '\\') {
+      fprintf(out, "\\u%04x", (unsigned) c);
+      i++;
+    } else if (c < 128) {
+      fputc(c, out);
+      i++;
+    } else {
+      mbstate_t state = {0};
+      size_t length = mbrtowc(NULL, text.buf + i, text.len - i, &state);
+      if (length == (size_t) -1 || length == (size_t) -2) {
+        fputs("\\ufffd", out);
+        i++;
+      } else {
+        fwrite(text.buf + i, 1, length, out);
+        i += length;
+      }
+    }
+  }
+  fputc('"', out);
+}
+
+static void serialize(struct dashboard *app, time_t sampled) {
+  char *json = NULL;
+  size_t length = 0;
+  FILE *out = open_memstream(&json, &length);
+  if (!out) return;
+  char iso[32];
+  utc_time(sampled, iso);
+  fprintf(out, "{\"sampledAt\":\"%s\",\"nativeOnly\":%s,\"sources\":{", iso, app->native_only ? "true" : "false");
+  for (unsigned i = 0; i < SOURCE_COUNT; i++) {
+    struct report *report = &app->reports[i];
+    fprintf(out, "%s\"%s\":{", i ? "," : "", sources[i]);
+    if (report->error) {
+      fprintf(out, "\"available\":false,\"reason\":\"%s\"}", report->error);
+    } else {
+      fputs("\"available\":true,\"values\":{", out);
+      bool comma = false;
+      for (unsigned j = 0; j < sizeof(counter_keys) / sizeof(*counter_keys); j++) {
+        if (report->values[j].rank) {
+          fprintf(out, "%s\"%s\":%" PRIu64, comma ? "," : "", counter_keys[j], report->values[j].number);
+          comma = true;
+        }
+      }
+      fputs("},\"raw\":", out);
+      write_json_string(out, report->raw);
+      fputc('}', out);
+    }
+  }
+  fputs("},\"history\":", out);
+  if (app->history_available) {
+    fputc('[', out);
+    for (int i = 0; i < HISTORY_HOURS; i++) {
+      utc_time((app->current_hour - i) * 3600, iso);
+      fprintf(out, "%s{\"hour\":\"%s\"", i ? "," : "", iso);
+      for (unsigned j = NATIVE; j <= WEB; j++) {
+        const struct history *value = &app->history[i][j];
+        if (value->samples > 0) {
+          fprintf(out, ",\"%s\":{\"average\":%.1f,\"peak\":%jd,\"samples\":%jd}", sources[j],
+                  (double) value->total / value->samples, (intmax_t) value->peak, (intmax_t) value->samples);
+        }
+      }
+      fputc('}', out);
+    }
+    fputc(']', out);
+  } else {
+    fputs("null", out);
+  }
+  fputc('}', out);
+  bool ok = !ferror(out);
+  if (fclose(out) != 0 || !ok) {
+    free(json);
+    return;
+  }
+  free(app->json);
+  app->json = json;
+  app->json_len = length;
+}
+
+static void reply(struct mg_connection *c, const char *status, const char *mime,
+                  struct mg_str body, bool head, const char *location) {
+  mg_printf(c, "HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %lu\r\n"
+               "Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n"
+               "X-Content-Type-Options: nosniff\r\nX-Robots-Tag: noindex, nofollow, noarchive\r\n"
+               "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; "
+               "connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n"
+               "Connection: close\r\n",
+            status, mime, (unsigned long) body.len);
+  if (location) mg_printf(c, "Location: %s\r\n", location);
+  mg_send(c, "\r\n", 2);
+  if (!head && body.len) mg_send(c, body.buf, body.len);
+  c->is_full = c->is_draining = 1;
+}
+
+static void reply_data(struct mg_connection *c, struct dashboard *app, bool head) {
+  if (app->json) {
+    reply(c, "200 OK", "application/json; charset=utf-8", mg_str_n(app->json, app->json_len), head, NULL);
+  } else {
+    reply(c, "503 Service Unavailable", "text/plain", mg_str("Statistics unavailable\n"), head, NULL);
+  }
+}
+
+static void serve(struct mg_connection *c, const struct mg_http_message *request, struct client_request *state) {
+  struct dashboard *app = c->fn_data;
+  const char prefix[] = "/stats/";
+  size_t key_end = sizeof(prefix) - 1 + KEY_SIZE;
+  struct mg_str uri = request->uri;
+  state->head = equal(request->method, "HEAD");
+  if (!state->head && !equal(request->method, "GET")) {
+    reply(c, "405 Method Not Allowed", "text/plain", mg_str("Method not allowed\n"), false, NULL);
+  } else if (request->query.len || uri.len < key_end || memcmp(uri.buf, prefix, sizeof(prefix) - 1) ||
+             CRYPTO_memcmp(uri.buf + sizeof(prefix) - 1, app->key, KEY_SIZE) ||
+             (uri.len > key_end && uri.buf[key_end] != '/')) {
+    reply(c, "404 Not Found", "text/plain", mg_str("Not found\n"), state->head, NULL);
+  } else if (uri.len == key_end) {
+    char location[sizeof(prefix) + KEY_SIZE + 1];
+    snprintf(location, sizeof(location), "%s%s/", prefix, app->key);
+    reply(c, "308 Permanent Redirect", "text/plain", mg_str(""), state->head, location);
+  } else {
+    struct mg_str route = mg_str_n(uri.buf + key_end + 1, uri.len - key_end - 1);
+    if (equal(route, "data.json")) {
+      uint64_t now = mg_millis();
+      if (app->json && now < app->cache_until) {
+        reply_data(c, app, state->head);
+      } else {
+        state->waiting = true;
+        if (!app->sampling) start_sample(app, now);
+      }
+      return;
+    }
+    for (size_t i = 0; i < sizeof(asset_types) / sizeof(*asset_types); i++) {
+      if (equal(route, asset_types[i].route)) {
+        reply(c, "200 OK", asset_types[i].mime, app->assets[i], state->head, NULL);
+        return;
+      }
+    }
+    reply(c, "404 Not Found", "text/plain", mg_str("Not found\n"), state->head, NULL);
+  }
+}
+
+static void client_event(struct mg_connection *c, int event, void *data) {
+  (void) data;
+  if (!c->is_accepted) return;
+  struct dashboard *app = c->fn_data;
+  struct client_request state;
+  memcpy(&state, c->data, sizeof(state));
+  if (event == MG_EV_ACCEPT) {
+    if (++app->clients > CLIENT_LIMIT) c->is_closing = 1;
+    state = (struct client_request) {.deadline = mg_millis() + 5000};
+  } else if (event == MG_EV_READ && !c->is_full) {
+    struct mg_http_message request;
+    int parsed = c->recv.len > REQUEST_LIMIT ? -1 : mg_http_parse((char *) c->recv.buf, c->recv.len, &request);
+    if (parsed < 0) {
+      c->is_closing = 1;
+    } else if (parsed > 0) {
+      c->is_full = 1;
+      serve(c, &request, &state);
+    }
+  } else if (event == MG_EV_POLL && mg_millis() >= state.deadline) {
+    c->is_closing = 1;
+  } else if (event == MG_EV_CLOSE) {
+    app->clients--;
+  }
+  memcpy(c->data, &state, sizeof(state));
+}
+
+static void poll_stats(struct dashboard *app) {
+  uint64_t now = mg_millis();
+  if (!app->sampling && *app->db_path && now >= app->next_history) start_sample(app, now);
+  if (!app->sampling) return;
+  bool pending = false;
+  for (unsigned i = 0; i < SOURCE_COUNT; i++) {
+    struct report *report = &app->reports[i];
+    if (!report->connection) continue;
+    pending = true;
+    if (now >= report->deadline) {
+      report->finished = true;
+      report->connection->is_closing = 1;
+    }
+  }
+  if (pending) return;
+
+  time_t sampled = time(NULL);
+  if (*app->db_path && now >= app->next_history) {
+    save_history(app, sampled / 3600);
+    app->next_history = now + SAMPLE_MS;
+  }
+  serialize(app, sampled);
+  app->sampling = false;
+  app->cache_until = now + 2000;
+  for (struct mg_connection *c = app->mgr.conns; c; c = c->next) {
+    if (!c->is_accepted || c->is_closing || c->is_draining) continue;
+    struct client_request state;
+    memcpy(&state, c->data, sizeof(state));
+    if (state.waiting) reply_data(c, app, state.head);
+  }
+}
+
+int main(int argc, char **argv) {
+  const char *config = NULL, *assets = NULL;
+  struct dashboard app = {0};
+  for (int i = 1; i + 1 < argc; i += 2) {
+    if (!strcmp(argv[i], "--config")) config = argv[i + 1];
+    else if (!strcmp(argv[i], "--assets")) assets = argv[i + 1];
+    else if (!strcmp(argv[i], "--backend-env")) app.env_path = argv[i + 1];
+    else return EXIT_FAILURE;
+  }
+  if (!config || !assets || argc % 2 == 0 || !load_config(&app, config, assets)) {
+    fprintf(stderr, "Cannot load the dashboard configuration, credential or assets.\n");
+    return EXIT_FAILURE;
+  }
+  const char *state = getenv("STATE_DIRECTORY");
+  if (state) {
+    int size = snprintf(app.db_path, sizeof(app.db_path), "%s/connections.sqlite3", state);
+    if (size < 0 || (size_t) size >= sizeof(app.db_path)) return EXIT_FAILURE;
+  }
+  setlocale(LC_CTYPE, "C.UTF-8");
+  signal(SIGTERM, stop_server);
+  signal(SIGINT, stop_server);
+  signal(SIGPIPE, SIG_IGN);
+  mg_mgr_init(&app.mgr);
+  char address[64];
+  snprintf(address, sizeof(address), "http://%s:%d", app.native_only ? "0.0.0.0" : "127.0.0.1", app.port);
+  bool listening = mg_listen(&app.mgr, address, client_event, &app) != NULL;
+  if (!listening) fprintf(stderr, "Could not listen on dashboard port %d.\n", app.port);
+  while (listening && !stopping) {
+    poll_stats(&app);
+    mg_mgr_poll(&app.mgr, 100);
+  }
+  mg_mgr_free(&app.mgr);
+  for (unsigned i = 0; i < SOURCE_COUNT; i++) free((void *) app.reports[i].raw.buf);
+  for (size_t i = 0; i < sizeof(asset_types) / sizeof(*asset_types); i++) free((void *) app.assets[i].buf);
+  free(app.json);
+  return listening ? EXIT_SUCCESS : EXIT_FAILURE;
+}

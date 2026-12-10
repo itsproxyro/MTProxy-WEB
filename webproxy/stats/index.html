@@ -32,7 +32,7 @@
             <div class="card-title"><div><h2></h2><p class="source-caption"></p></div><span class="badge"></span></div>
             <p class="service-message" hidden></p>
             <div class="summary">
-              <dl class="client-metric"><div><dt>Active client connections</dt><dd></dd></div></dl>
+              <dl class="client-metric"><div><dt>Active client TCP connections</dt><dd></dd></div></dl>
               <details class="diagnostics">
                 <summary>Connection and process details</summary>
                 <dl class="metrics"></dl>
@@ -47,14 +47,14 @@
       </section>
       <section class="card history" aria-labelledby="history-title">
         <div class="card-title"><h2 id="history-title">Client connections by hour</h2></div>
-        <p class="source-caption">Last 24 hours in UTC. Samples taken every 30 seconds. Counts measure TCP connections and can include multiple connections from one client.</p>
+        <p class="source-caption">Last 24 hours in UTC. Samples are taken every 30 seconds. A client can have multiple TCP connections.</p>
         <p class="service-message" id="history-status">Waiting for connection history.</p>
         <div class="history-scroll" id="history-table" hidden>
           <table>
-            <colgroup><col></colgroup><colgroup span="2"></colgroup><colgroup span="2"></colgroup>
+            <colgroup><col></colgroup><colgroup span="2"></colgroup><colgroup span="2" data-web-history></colgroup>
             <thead>
-              <tr><th scope="col" rowspan="2">Hour (UTC)</th><th scope="colgroup" colspan="2">Native</th><th scope="colgroup" colspan="2">WEB</th></tr>
-              <tr><th scope="col">Average</th><th scope="col">Sampled peak</th><th scope="col">Average</th><th scope="col">Sampled peak</th></tr>
+              <tr><th scope="col" rowspan="2">Hour (UTC)</th><th scope="colgroup" colspan="2">Native</th><th scope="colgroup" colspan="2" data-web-history>WEB</th></tr>
+              <tr><th scope="col">Average</th><th scope="col">Sampled peak</th><th scope="col" data-web-history>Average</th><th scope="col" data-web-history>Sampled peak</th></tr>
             </thead>
             <tbody id="hourly-connections"></tbody>
           </table>
@@ -67,7 +67,7 @@
         <div class="raw-toolbar">
           <fieldset id="sources"><legend class="sr-only">Choose a service</legend>
             <label><input type="radio" name="source" value="web" checked><span>WEB backend</span></label>
-            <label><input type="radio" name="source" value="native"><span>Native proxy</span></label>
+            <label><input id="native-source" type="radio" name="source" value="native"><span>Native proxy</span></label>
             <label><input type="radio" name="source" value="relay"><span>WEB relay</span></label>
           </fieldset>
           <label class="sr-only" for="search">Search statistics</label>

@@ -4,6 +4,7 @@
 import argparse
 import contextlib
 import fcntl
+from http.client import HTTPException
 import ipaddress
 import json
 import os
@@ -29,6 +30,10 @@ BACKEND = "mtproxy-web-backend.service"
 RELAY = "mtproxy-web-relay.service"
 TIMER = "mtproxy-web-refresh.timer"
 DASHBOARD = "mtproxy-web-stats.service"
+STATS_BINARY = "mtproxy-stats"
+HTTP_DASHBOARD = "mtproxy-stats.service"
+HTTP_CONFIG = Path("/etc/mtproxy-stats")
+HTTP_APP = Path("/opt/mtproxy-stats")
 UNITS = (BACKEND, RELAY, "mtproxy-web-refresh.service", TIMER)
 TELEGRAM_FILES = {
     "proxy-secret": "https://core.telegram.org/getProxySecret",
@@ -133,6 +138,16 @@ def valid_public_ipv4(value):
     raise argparse.ArgumentTypeError("Supply a public IPv4 address for this server.")
 
 
+def valid_http_ipv4(value):
+    try:
+        address = ipaddress.IPv4Address(value)
+        if not address.is_unspecified and not address.is_multicast and int(address) != 0xffffffff:
+            return str(address)
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("Supply the public or LAN IPv4 address used to reach this server.")
+
+
 def valid_wait(value):
     if value.isascii() and value.isdecimal() and len(value) <= 3 and 1 <= int(value) <= 600:
         return int(value)
@@ -157,14 +172,14 @@ def valid_upstream(value):
     raise argparse.ArgumentTypeError("Use a local origin such as http://127.0.0.1:3000.")
 
 
-def check_ports(ports):
+def check_ports(ports, host="127.0.0.1"):
     if len(set(ports)) != len(ports):
         raise ValueError("The three private ports must be different.")
     for port in ports:
         with socket.socket() as listener:
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
-                listener.bind(("127.0.0.1", port))
+                listener.bind((host, port))
             except OSError as exc:
                 raise ValueError(f"Local port {port} is already in use.") from exc
 
@@ -401,52 +416,105 @@ def dashboard_caddy(fragment, relay_port, dashboard_port, public_ip, version):
     return fragment
 
 
-def show_dashboard(_args=None):
-    settings_path = CONFIG / "dashboard.json"
-    if not settings_path.is_file():
-        status_line("STATS", "Enable the dashboard with: python3 webproxy/webproxyctl.py stats enable")
-        return
-    try:
-        key = (CONFIG / "dashboard.key").read_text().strip()
-    except PermissionError:
-        status_line("STATS", "Use sudo /opt/mtproxy-web/bin/webproxyctl.py stats link to view the private URL.")
-        return
-    settings = read_json(settings_path)
+def dashboard_key(path, rotate=False):
+    key = secrets.token_urlsafe(32) if rotate or not path.exists() else path.read_text().strip()
     if not re.fullmatch(r"[A-Za-z0-9_-]{43}", key):
-        raise ValueError("The dashboard key is invalid. Run stats enable --rotate to replace it.")
-    status_line("STATS", "Private dashboard · keep these links private")
-    print(f"https://{settings['domain']}/stats/{key}/")
-    if settings.get("ip"):
-        print(f"https://{settings['ip']}/stats/{key}/")
+        raise ValueError("The dashboard key is invalid. Rerun the enable command with --rotate.")
+    return key
 
 
-def dashboard_assets():
-    files = {
-        APP / "bin/dashboard_server.py": SOURCE / "dashboard_server.py",
-        UNIT_DIR / DASHBOARD: SOURCE / "systemd" / DASHBOARD,
-    }
+def show_dashboard(_args=None, *, directories=None):
+    links = []
+    for directory in directories or (HTTP_CONFIG, CONFIG):
+        settings_path = directory / "dashboard.json"
+        if not settings_path.is_file():
+            continue
+        try:
+            key = (directory / "dashboard.key").read_text().strip()
+        except PermissionError:
+            status_line("STATS", "Run stats link with sudo to view the dashboard links.")
+            return
+        if not re.fullmatch(r"[A-Za-z0-9_-]{43}", key):
+            raise ValueError("The dashboard key is invalid. Rerun the enable command with --rotate.")
+        settings = read_json(settings_path)
+        if directory == HTTP_CONFIG:
+            links.append(f"http://{settings['ip']}:{settings['listen_port']}/stats/{key}/")
+        else:
+            links.append(f"https://{settings['domain']}/stats/{key}/")
+            if settings.get("ip"):
+                links.append(f"https://{settings['ip']}/stats/{key}/")
+    if not links:
+        status_line("STATS", "Run stats enable to publish the dashboard.")
+        return
+    status_line("STATS", "Dashboard links · keep these links private")
+    for link in links:
+        print(link)
+
+
+def dashboard_assets(app, unit):
+    build = SOURCE / "build"
+    build.mkdir(exist_ok=True)
+    with (build / ".lock").open("a", encoding="utf-8") as lockfile:
+        fcntl.flock(lockfile, fcntl.LOCK_EX)
+        run("make", "-C", str(SOURCE / "relay"), "stats", quiet=True)
+        binary = (build / STATS_BINARY).read_bytes()
+    files = {app / "bin" / STATS_BINARY: binary,
+             UNIT_DIR / unit: (SOURCE / "systemd" / unit).read_bytes()}
     for name in ("index.html", "dashboard.css", "dashboard.js"):
-        files[APP / "stats" / name] = SOURCE / "stats" / name
-    return {path: source.read_bytes() for path, source in files.items()}
+        files[app / "stats" / name] = (SOURCE / "stats" / name).read_bytes()
+    return files
 
 
-def dashboard_ready(port, key):
+@contextlib.contextmanager
+def update_dashboard_files(files, key_path):
+    backups = {}
+    for path in files:
+        if path.exists():
+            info = path.stat()
+            backups[path] = (path.read_bytes(), stat.S_IMODE(info.st_mode), (info.st_uid, info.st_gid))
+    try:
+        for path, data in files.items():
+            _, old_mode, owner = backups.get(path, (None, 0o644, None))
+            mode = 0o400 if path == key_path else old_mode
+            if path.name == STATS_BINARY:
+                mode = 0o755
+            atomic_write(path, data, mode, owner)
+        yield
+    except BaseException:
+        for path in files:
+            if path in backups:
+                atomic_write(path, *backups[path])
+            else:
+                path.unlink(missing_ok=True)
+        raise
+
+
+def dashboard_ready(port, key, unit=DASHBOARD):
     address = f"http://127.0.0.1:{port}/stats/{key}/"
     deadline = time.monotonic() + 8
     while True:
         try:
             with HTTP.open(address, timeout=.5) as response:
-                if response.geturl() == address and response.status == 200 and b"<title>" in response.read(2048):
-                    return
-        except OSError:
+                page_ready = response.geturl() == address and response.status == 200 and b"<title>" in response.read(2048)
+            if page_ready:
+                with HTTP.open(address + "data.json", timeout=3) as response:
+                    data = json.load(response)
+                    sources = data.get("sources") if isinstance(data, dict) else None
+                    if isinstance(sources, dict) and {"native", "web", "relay"} <= sources.keys():
+                        return
+        except (OSError, ValueError, HTTPException):
             pass
         if time.monotonic() >= deadline:
-            raise RuntimeError("The local dashboard service did not start. See journalctl -u mtproxy-web-stats.")
+            raise RuntimeError(f"The dashboard did not respond. See journalctl -u {unit}.")
         time.sleep(.15)
 
 
 def enable_dashboard(args):
-    relay_settings = read_json(CONFIG / "relay.json")
+    relay_path = CONFIG / "relay.json"
+    if not relay_path.is_file():
+        enable_http_dashboard(args)
+        return
+    relay_settings = read_json(relay_path)
     caddy = shutil.which("caddy")
     if not caddy:
         raise ValueError("Install Caddy or add its executable to the command path.")
@@ -477,43 +545,29 @@ def enable_dashboard(args):
         status_line("NATIVE", "That port belongs to the WEB backend. Set --native-port to the native process's -p port.", "wait")
     relay_port = int(relay_settings["listen"].rsplit(":", 1)[1])
     admin_port = int(relay_settings["admin_listen"].rsplit(":", 1)[1])
-    key = secrets.token_urlsafe(32) if args.rotate or not key_path.exists() else key_path.read_text().strip()
-    if not re.fullmatch(r"[A-Za-z0-9_-]{43}", key):
-        raise ValueError("The dashboard key is invalid. Run stats enable --rotate to replace it.")
+    key = dashboard_key(key_path, args.rotate)
     settings = {"domain": relay_settings["public_hostname"], "ip": public_ip, "listen_port": port,
                 "native_port": native_port, "web_port": web_port, "relay_port": admin_port}
     fragment_path = CONFIG / "Caddyfile"
-    files = dashboard_assets() | {
+    files = dashboard_assets(APP, DASHBOARD) | {
         settings_path: json.dumps(settings, indent=2) + "\n",
         key_path: key + "\n",
         fragment_path: dashboard_caddy(fragment_path.read_text(), relay_port, port, public_ip, version),
     }
-    backups = {}
-    for path in files:
-        if path.exists():
-            info = path.stat()
-            backups[path] = (path.read_bytes(), stat.S_IMODE(info.st_mode), (info.st_uid, info.st_gid))
     was_running = subprocess.run(("systemctl", "is-active", "--quiet", DASHBOARD), check=False).returncode == 0
     (APP / "stats").mkdir(mode=0o755, exist_ok=True)
     reload_attempted = False
     status_line("STATS", "Installing the local stats service and validating Caddy")
     try:
-        for path, data in files.items():
-            _, old_mode, owner = backups.get(path, (None, 0o644, None))
-            atomic_write(path, data, 0o400 if path == key_path else old_mode, owner)
-        run(caddy, "validate", "--config", str(live), "--adapter", "caddyfile", quiet=True)
-        systemctl("daemon-reload")
-        systemctl("restart", DASHBOARD)
-        dashboard_ready(port, key)
-        reload_attempted = True
-        reload_caddy(caddy, live, args.caddy_admin)
-        systemctl("enable", "--quiet", DASHBOARD)
+        with update_dashboard_files(files, key_path):
+            run(caddy, "validate", "--config", str(live), "--adapter", "caddyfile", quiet=True)
+            systemctl("daemon-reload")
+            systemctl("restart", DASHBOARD)
+            dashboard_ready(port, key, DASHBOARD)
+            reload_attempted = True
+            reload_caddy(caddy, live, args.caddy_admin)
+            systemctl("enable", "--quiet", DASHBOARD)
     except BaseException:
-        for path in files:
-            if path in backups:
-                atomic_write(path, *backups[path])
-            else:
-                path.unlink(missing_ok=True)
         quiet_systemctl("daemon-reload")
         if was_running:
             quiet_systemctl("restart", DASHBOARD)
@@ -526,7 +580,56 @@ def enable_dashboard(args):
     status_line("STATS", "Dashboard enabled", "ready")
     if public_ip:
         status_line("IP", "The direct IP link will work once Caddy obtains its certificate.", "wait")
-    show_dashboard()
+    show_dashboard(directories=(CONFIG,))
+
+
+def enable_http_dashboard(args):
+    settings_path = HTTP_CONFIG / "dashboard.json"
+    key_path = HTTP_CONFIG / "dashboard.key"
+    previous = read_json(settings_path) if settings_path.is_file() else {}
+    current_port = previous.get("listen_port")
+    requested_port = getattr(args, "port", None)
+    port = requested_port if requested_port is not None else previous.get("listen_port", 8080)
+    native_port = args.native_port if args.native_port is not None else previous.get("native_port", 8888)
+    if port == native_port:
+        raise ValueError("The HTTP dashboard port and the native proxy stats port must be different.")
+    was_running = subprocess.run(("systemctl", "is-active", "--quiet", HTTP_DASHBOARD), check=False).returncode == 0
+    if port != current_port or not was_running:
+        check_ports((port,), host="0.0.0.0")
+    key = dashboard_key(key_path, args.rotate)
+    address = str(args.ip) if args.ip is not None else detect_dashboard_ipv4(previous.get("ip"))
+    settings = {"ip": address, "listen_port": port, "native_port": native_port, "standalone_http": True}
+    files = dashboard_assets(HTTP_APP, HTTP_DASHBOARD) | {
+        settings_path: json.dumps(settings, indent=2) + "\n",
+        key_path: key + "\n",
+    }
+    HTTP_CONFIG.mkdir(mode=0o755, exist_ok=True)
+    for name in ("bin", "stats"):
+        (HTTP_APP / name).mkdir(mode=0o755, parents=True, exist_ok=True)
+
+    was_enabled = subprocess.run(("systemctl", "is-enabled", "--quiet", HTTP_DASHBOARD),
+                                 check=False, stderr=subprocess.DEVNULL).returncode == 0
+    status_line("STATS", "Installing the standalone HTTP dashboard")
+    restarting = enabling = False
+    try:
+        with update_dashboard_files(files, key_path):
+            systemctl("daemon-reload")
+            restarting = True
+            systemctl("restart", HTTP_DASHBOARD)
+            dashboard_ready(port, key, HTTP_DASHBOARD)
+            enabling = True
+            systemctl("enable", "--quiet", HTTP_DASHBOARD)
+    except BaseException:
+        if enabling and not was_enabled:
+            quiet_systemctl("disable", "--quiet", HTTP_DASHBOARD)
+        if restarting:
+            quiet_systemctl("stop", HTTP_DASHBOARD)
+        quiet_systemctl("daemon-reload")
+        if restarting and was_running:
+            quiet_systemctl("start", HTTP_DASHBOARD)
+        raise
+    status_line("STATS", "Standalone HTTP dashboard enabled", "ready")
+    show_dashboard(directories=(HTTP_CONFIG,))
 
 
 def command_output(*command):
@@ -611,6 +714,32 @@ def prepare(_args):
     run("bash", str(SOURCE / "build.sh"))
 
 
+def route_ipv4():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.connect(("1.1.1.1", 53))
+        return ipaddress.IPv4Address(probe.getsockname()[0])
+
+
+def public_egress_ipv4():
+    with HTTP.open("https://api.ipify.org", timeout=6) as response:
+        return valid_public_ipv4(response.read(64).decode("ascii").strip())
+
+
+def detect_dashboard_ipv4(previous=None):
+    try:
+        local = route_ipv4()
+        if local.is_global:
+            return str(local)
+    except OSError:
+        local = ipaddress.IPv4Address("127.0.0.1")
+    try:
+        return str(public_egress_ipv4())
+    except (OSError, UnicodeError, HTTPException, argparse.ArgumentTypeError):
+        address = previous or str(local)
+        status_line("IP", f"Public IPv4 detection unavailable. Using {address}.", "wait")
+        return address
+
+
 def resolve_nat(args):
     try:
         records = {ipaddress.IPv4Address(item[4][0]) for item in
@@ -624,15 +753,12 @@ def resolve_nat(args):
             raise ValueError(str(exc)) from exc
         mapping = args.nat_info
     else:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-            probe.connect(("1.1.1.1", 53))
-            local = ipaddress.IPv4Address(probe.getsockname()[0])
+        local = route_ipv4()
         public = args.public_ip or local
         if not args.public_ip and not local.is_global:
             try:
-                with HTTP.open("https://api.ipify.org", timeout=6) as response:
-                    public = valid_public_ipv4(response.read(64).decode("ascii").strip())
-            except (OSError, UnicodeError, argparse.ArgumentTypeError) as exc:
+                public = public_egress_ipv4()
+            except (OSError, UnicodeError, HTTPException, argparse.ArgumentTypeError) as exc:
                 raise ValueError("Could not detect the public IPv4. Supply --public-ip PUBLIC_IPV4.") from exc
         mapping = f"{local}:{public}" if local != public else None
     if records != {public}:
@@ -884,7 +1010,7 @@ def upgrade(args):
     backups = {APP / "bin" / name: ((APP / "bin" / name).read_bytes(), 0o755) for name in programs}
     backups[env_path] = (env_path.read_bytes(), 0o644)
     backups[profiles_path] = (old_profiles, stat.S_IMODE(profiles_path.stat().st_mode))
-    dashboard = dashboard_assets() if (CONFIG / "dashboard.json").is_file() else {}
+    dashboard = dashboard_assets(APP, DASHBOARD) if (CONFIG / "dashboard.json").is_file() else {}
     for path in dashboard:
         backups[path] = (path.read_bytes(), stat.S_IMODE(path.stat().st_mode)) if path.exists() else None
     theme_root = APP / "themes"
@@ -905,7 +1031,7 @@ def upgrade(args):
         for name, program in programs.items():
             atomic_write(APP / "bin" / name, program.read_bytes(), 0o755)
         for path, data in dashboard.items():
-            atomic_write(path, data)
+            atomic_write(path, data, 0o755 if path.name == STATS_BINARY else 0o644)
         env["WEB_STATS_PORT"] = stats_port
         if args.proxy_tag is not None:
             env["WEB_PROXY_TAG"] = args.proxy_tag
@@ -1048,7 +1174,7 @@ def main():
     stats_parser = sub.add_parser("stats", help="manage the private browser dashboard")
     stats_actions = stats_parser.add_subparsers(dest="stats_action", required=True)
     stats_actions.add_parser("link", help="print the private dashboard URLs").set_defaults(handler=show_dashboard)
-    stats_enable = stats_actions.add_parser("enable", help="publish statistics through Caddy")
+    stats_enable = stats_actions.add_parser("enable", help="publish statistics through WEB or standalone HTTP")
     stats_enable.add_argument("--ip", type=valid_public_ipv4, help="also publish over a public IPv4 TLS certificate")
     stats_enable.add_argument("--native-port", type=valid_port, help="the native proxy's -p statistics port")
     stats_enable.add_argument("--rotate", action="store_true", help="replace the dashboard key")
@@ -1056,6 +1182,12 @@ def main():
     stats_enable.add_argument("--caddyfile", type=Path, default=DEFAULT_CADDYFILE)
     stats_enable.add_argument("--caddy-admin")
     stats_enable.set_defaults(handler=enable_dashboard)
+    stats_http = stats_actions.add_parser("enable-http", help="publish a native-only dashboard over IPv4 HTTP")
+    stats_http.add_argument("--ip", type=valid_http_ipv4, help="override IPv4 detection for the dashboard URL")
+    stats_http.add_argument("--port", type=valid_port, help="the HTTP dashboard port (default: 8080)")
+    stats_http.add_argument("--native-port", type=valid_port, help="the native proxy's -p statistics port (default: 8888)")
+    stats_http.add_argument("--rotate", action="store_true", help="replace the HTTP dashboard key")
+    stats_http.set_defaults(handler=enable_http_dashboard)
     carrier_parser = sub.add_parser("carrier")
     carrier_parser.add_argument("mode", choices=CARRIERS)
     carrier_parser.set_defaults(handler=change_carrier)

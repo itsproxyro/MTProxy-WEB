@@ -59,6 +59,7 @@ a:focus-visible, input:focus-visible, button:focus-visible, pre:focus-visible, i
 .button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
 .button:disabled { opacity: .48; cursor: default; }
 .service-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
+.service-grid[data-native-only="true"] { grid-template-columns: minmax(0, 1fr); }
 .card { min-width: 0; border: 1px solid var(--border); border-radius: 1rem; background: var(--surface); padding: clamp(1rem, 3vw, 1.55rem); }
 .card-title { display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: .55rem; }
 .card-title h2 { font-size: 1.23rem; font-weight: 700; }
