@@ -66,7 +66,7 @@ int op_stat_write (stats_buffer_t *sb) { return 0; }
 
 int my_pid;
 
-int connections_prepare_stat (stats_buffer_t *sb);
+void connections_prepare_stat (stats_buffer_t *sb, const struct connections_stat *connections);
 int udp_prepare_stat (stats_buffer_t *sb);
 int tl_parse_prepare_stat (stats_buffer_t *sb);
 int raw_msg_prepare_stat (stats_buffer_t *sb);
@@ -93,7 +93,7 @@ extern long long event_timer_remove_ops;
 extern long long long_queries_cnt;
 extern long long long_cpu_queries_cnt;
 
-int prepare_stats (char *buff, int buff_size) {
+int prepare_stats_with_connections (char *buff, int buff_size, const struct connections_stat *connections) {
   if (buff_size <= 0) {
     /* (SIGSEGV guard)                                */
     /* in snprintf function second arg type is size_t */
@@ -137,7 +137,7 @@ int prepare_stats (char *buff, int buff_size) {
       );
 
 
-  connections_prepare_stat (&sb);
+  connections_prepare_stat (&sb, connections);
   raw_msg_prepare_stat (&sb);
   raw_msg_buffer_prepare_stat (&sb);
   tl_parse_prepare_stat (&sb);
@@ -152,6 +152,10 @@ int prepare_stats (char *buff, int buff_size) {
     "stats_generate_time\t%.6f\n",
     get_utime_monotonic () - um);
   return sb.pos;
+}
+
+int prepare_stats (char *buff, int buff_size) {
+  return prepare_stats_with_connections (buff, buff_size, NULL);
 }
 
 void output_std_stats (void) {

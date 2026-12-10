@@ -424,8 +424,7 @@ long long mtproto_proxy_errors;
 char proxy_tag[16];
 int proxy_tag_set;
 
-static void update_local_stats_copy (struct worker_stats *S) {
-  __atomic_add_fetch (&S->cnt, 1, __ATOMIC_SEQ_CST);
+static void fetch_local_worker_stats (struct worker_stats *S) {
   S->updated_at = now;
 #define UPD(x)	S->x = x;
   fetch_tot_dh_rounds_stat (S->tot_dh_rounds);
@@ -457,7 +456,13 @@ static void update_local_stats_copy (struct worker_stats *S) {
   UPD (http_queries); 
   UPD (http_bad_headers);
 #undef UPD
-  __atomic_add_fetch (&S->cnt, 1, __ATOMIC_SEQ_CST);
+}
+
+static void publish_worker_stats (struct worker_stats *slot, const struct worker_stats *snapshot) {
+  const size_t offset = offsetof (struct worker_stats, updated_at);
+  __atomic_add_fetch (&slot->cnt, 1, __ATOMIC_SEQ_CST);
+  memcpy ((char *) slot + offset, (const char *) snapshot + offset, sizeof (*slot) - offset);
+  __atomic_add_fetch (&slot->cnt, 1, __ATOMIC_SEQ_CST);
 }
 
 static inline void add_stats (struct worker_stats *sum, const struct worker_stats *W) {
@@ -470,7 +475,15 @@ static inline void add_stats (struct worker_stats *sum, const struct worker_stat
   UPD (conn.active_dh_connections); 
   UPD (conn.outbound_connections); 
   UPD (conn.active_outbound_connections); 
-  UPD (conn.ready_outbound_connections); 
+  UPD (conn.ready_outbound_connections);
+  UPD (conn.outbound_connections_created);
+  UPD (conn.total_connect_failures);
+  UPD (conn.inbound_connections);
+  UPD (conn.active_inbound_connections);
+  UPD (conn.active_client_connections);
+  UPD (conn.inbound_connections_accepted);
+  UPD (conn.listening_connections);
+  UPD (conn.unused_connections_closed);
   UPD (conn.active_special_connections);
   UPD (conn.max_special_connections);
   UPD (conn.allocated_connections);
@@ -480,13 +493,16 @@ static inline void add_stats (struct worker_stats *sum, const struct worker_stat
   UPD (conn.allocated_targets); 
   UPD (conn.ready_targets); 
   UPD (conn.active_targets); 
-  UPD (conn.inactive_targets); 
+  UPD (conn.inactive_targets);
+  UPD (conn.free_targets);
   UPD (conn.tcp_readv_calls);
   UPD (conn.tcp_readv_intr);
   UPD (conn.tcp_readv_bytes);
   UPD (conn.tcp_writev_calls);
   UPD (conn.tcp_writev_intr);
   UPD (conn.tcp_writev_bytes);
+  UPD (conn.free_later_size);
+  UPD (conn.free_later_total);
   UPD (conn.accept_calls_failed);
   UPD (conn.accept_nonblock_set_failed);
   UPD (conn.accept_connection_limit_failed);
@@ -536,15 +552,13 @@ void update_local_stats (void) {
   if (!slave_mode) {
     return;
   }
-  update_local_stats_copy (WStats + worker_id * 2);
-  update_local_stats_copy (WStats + worker_id * 2 + 1);
+  struct worker_stats snapshot = {0};
+  fetch_local_worker_stats (&snapshot);
+  publish_worker_stats (WStats + worker_id * 2, &snapshot);
+  publish_worker_stats (WStats + worker_id * 2 + 1, &snapshot);
 }
 
-static int read_worker_stats (int worker, struct worker_stats *snapshot) {
-  int pid = __atomic_load_n (&worker_pids[worker], __ATOMIC_ACQUIRE);
-  if (!pid) {
-    return 0;
-  }
+static int read_worker_stats (int worker, int pid, struct worker_stats *snapshot) {
   // Writers update one copy at a time. Never block the stats listener on a worker.
   for (int attempt = 0; attempt < 4; attempt++) {
     const struct worker_stats *slot = &WStats[worker * 2 + (attempt & 1)];
@@ -561,14 +575,21 @@ static int read_worker_stats (int worker, struct worker_stats *snapshot) {
   return 0;
 }
 
-static void compute_stats_sum (struct worker_stats *sum) {
+static int compute_stats_sum (struct worker_stats *sum, int *pids) {
+  int sampled = 0;
   memset (sum, 0, sizeof (*sum));
   for (int i = 0; i < workers; i++) {
+    int pid = __atomic_load_n (&worker_pids[i], __ATOMIC_ACQUIRE);
+    if (pids) {
+      pids[i] = pid;
+    }
     struct worker_stats snapshot;
-    if (read_worker_stats (i, &snapshot)) {
+    if (pid && read_worker_stats (i, pid, &snapshot)) {
       add_stats (sum, &snapshot);
+      sampled++;
     }
   }
+  return sampled;
 }
 
 
@@ -580,28 +601,32 @@ static void compute_stats_sum (struct worker_stats *sum) {
 
 
 void mtfront_prepare_stats (stats_buffer_t *sb) {
-  struct connections_stat conn;
+  struct connections_stat local_conn;
   struct buffers_stat bufs;
   long long tot_dh_rounds[3];
   int allocated_aes_crypto, allocated_aes_crypto_temp;
   int uptime = now - start_time;
   struct worker_stats sum;
-  compute_stats_sum (&sum);
-  fetch_connections_stat (&conn);
+  int pids[MAX_WORKERS];
+  int sampled = compute_stats_sum (&sum, pids);
+  if (!workers) {
+    fetch_connections_stat (&local_conn);
+  }
+  const struct connections_stat *conn = workers ? &sum.conn : &local_conn;
   fetch_buffers_stat (&bufs);
   fetch_tot_dh_rounds_stat (tot_dh_rounds);
   fetch_aes_crypto_stat (&allocated_aes_crypto, &allocated_aes_crypto_temp);
 
-  sb_prepare (sb);
+  sb_prepare (sb, conn);
   sb_memory (sb, AM_GET_MEMORY_USAGE_SELF);
   if (workers) {
     int running = 0;
     for (int i = 0; i < workers; i++) {
-      int pid = __atomic_load_n (&worker_pids[i], __ATOMIC_ACQUIRE);
-      running += pid != 0;
-      sb_printf (sb, "worker_%d_pid\t%d\n", i, pid);
+      running += pids[i] != 0;
+      sb_printf (sb, "worker_%d_pid\t%d\n", i, pids[i]);
     }
-    sb_printf (sb, "workers_running\t%d\nsupervisor_pid\t%d\n", running, (int) getppid ());
+    sb_printf (sb, "workers_running\t%d\nworkers_sampled\t%d\nsupervisor_pid\t%d\n",
+               running, sampled, (int) getppid ());
   }
 
 #define S(x)	((x)+(sum.x))
@@ -691,30 +716,30 @@ void mtfront_prepare_stats (stats_buffer_t *sb) {
 	     S(rpc_dropped_answers),
 	     S(rpc_dropped_running),
 	     window_clamp,
-	     SW(conn.ready_targets),
-	     SW(conn.allocated_targets),
-	     SW(conn.active_targets),
-	     SW(conn.inactive_targets),
-	     S(conn.active_connections),
-	     S(conn.active_outbound_connections),
-	     S(conn.ready_outbound_connections),
+	     conn->ready_targets,
+	     conn->allocated_targets,
+	     conn->active_targets,
+	     conn->inactive_targets,
+	     conn->active_connections,
+	     conn->active_outbound_connections,
+	     conn->ready_outbound_connections,
 	     S(allocated_aes_crypto),
-	     S(conn.allocated_connections),
-	     S(conn.allocated_outbound_connections),
-	     S(conn.allocated_inbound_connections),
-	     S(conn.allocated_socket_connections),
-	     S(conn.active_dh_connections),
+	     conn->allocated_connections,
+	     conn->allocated_outbound_connections,
+	     conn->allocated_inbound_connections,
+	     conn->allocated_socket_connections,
+	     conn->active_dh_connections,
 	     S(tot_dh_rounds[0]),
 	     S(tot_dh_rounds[1]),
 	     S(tot_dh_rounds[2]),
-	     SW(conn.active_special_connections),
-	     SW(conn.max_special_connections),
-	     S(conn.accept_init_accepted_failed), 
-	     S(conn.accept_calls_failed),
-	     S(conn.accept_connection_limit_failed),
-	     S(conn.accept_rate_limit_failed),
-	     S(conn.accept_nonblock_set_failed),
-	     S(conn.connections_failed_no_buffers),
+	     conn->active_special_connections,
+	     conn->max_special_connections,
+	     conn->accept_init_accepted_failed,
+	     conn->accept_calls_failed,
+	     conn->accept_connection_limit_failed,
+	     conn->accept_rate_limit_failed,
+	     conn->accept_nonblock_set_failed,
+	     conn->connections_failed_no_buffers,
 	     S(ext_connections),
 	     S(ext_connections_created),
 	     S(ev_heap_size),
@@ -2086,7 +2111,7 @@ void init_ct_server_mtfront (void) {
 void check_special_connections_overflow (void) {
   if (max_special_connections && !slave_mode) {
     struct worker_stats sum;
-    compute_stats_sum (&sum);
+    compute_stats_sum (&sum, NULL);
     int max_user_conn = workers ? sum.conn.max_special_connections : max_special_connections;
     int cur_user_conn = workers ? sum.conn.active_special_connections : active_special_connections;
     if (cur_user_conn * 10 > max_user_conn * 9) {
@@ -2122,8 +2147,10 @@ void mtfront_pre_loop (void) {
   }
   if (!workers) {
     for (i = 0; i < http_ports_num; i++) {
-      if (init_listening_tcpv6_connection (http_sfd[i], &ct_tcp_rpc_ext_server_mtfront, &ext_rpc_methods,
-          enable_ipv6 | SM_LOWPRIO | (domain_count == 0 ? SM_NOQACK : 0) | (max_special_connections ? SM_SPECIAL : 0)) < 0) {
+      int mode = enable_ipv6 | SM_LOWPRIO | SM_PROXY_CLIENT;
+      mode |= domain_count == 0 ? SM_NOQACK : 0;
+      mode |= max_special_connections ? SM_SPECIAL : 0;
+      if (init_listening_tcpv6_connection (http_sfd[i], &ct_tcp_rpc_ext_server_mtfront, &ext_rpc_methods, mode) < 0) {
         kprintf ("cannot initialize client listener on port %d\n", http_port[i]);
         exit (1);
       }

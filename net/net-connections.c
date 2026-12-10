@@ -80,6 +80,7 @@ static int conn_generation;
 static int max_connection_fd = MAX_CONNECTIONS;
 
 int active_special_connections, max_special_connections = MAX_CONNECTIONS;
+static int active_client_connections;
 
 int special_listen_sockets;
 
@@ -116,62 +117,67 @@ long long free_later_total;
 
 MODULE_INIT
 
-MODULE_STAT_FUNCTION
-  SB_SUM_ONE_I (active_connections);
-  SB_SUM_ONE_I (active_dh_connections);
-  
-  SB_SUM_ONE_I (outbound_connections);
-  SB_SUM_ONE_I (ready_outbound_connections); 
-  SB_SUM_ONE_I (active_outbound_connections); 
-  SB_SUM_ONE_LL (outbound_connections_created);
-  SB_SUM_ONE_LL (total_connect_failures);
-  
-  SB_SUM_ONE_I (inbound_connections);
-  //SB_SUM_ONE_I (ready_inbound_connections); 
-  SB_SUM_ONE_I (active_inbound_connections); 
-  SB_SUM_ONE_LL (inbound_connections_accepted);
+void connections_prepare_stat (stats_buffer_t *sb, const struct connections_stat *st) {
+  struct connections_stat local;
+  if (!st) {
+    fetch_connections_stat (&local);
+    st = &local;
+  }
 
-  SB_SUM_ONE_I (listening_connections);
-  SB_SUM_ONE_LL (unused_connections_closed);
-  SB_SUM_ONE_I (ready_targets);
-  SB_SUM_ONE_I (allocated_targets);
-  SB_SUM_ONE_I (active_targets);
-  SB_SUM_ONE_I (inactive_targets);
-  SB_SUM_ONE_I (free_targets);
-  sb_printf (sb,
-    "max_connections\t%d\n"
-    "active_special_connections\t%d\n"
-    "max_special_connections\t%d\n"
-    ,
-    max_connection_fd,
-    active_special_connections,
-    max_special_connections
-    );
-  SBP_PRINT_I32(max_accept_rate);
-  SBP_PRINT_DOUBLE(cur_accept_rate_remaining);
-  SBP_PRINT_I32(max_connection);
-  SBP_PRINT_I32(conn_generation);
+  sb_printf (sb, ">>>>>>connections>>>>>>\tstart\n");
+#define PRINT_I(name) sb_printf (sb, "%s\t%d\n", #name, st->name)
+#define PRINT_LL(name) sb_printf (sb, "%s\t%lld\n", #name, st->name)
+  PRINT_I (active_connections);
+  PRINT_I (active_dh_connections);
+  PRINT_I (outbound_connections);
+  PRINT_I (ready_outbound_connections);
+  PRINT_I (active_outbound_connections);
+  PRINT_LL (outbound_connections_created);
+  PRINT_LL (total_connect_failures);
 
-  SB_SUM_ONE_I (allocated_connections);
-  SB_SUM_ONE_I (allocated_outbound_connections);
-  SB_SUM_ONE_I (allocated_inbound_connections);
-  SB_SUM_ONE_I (allocated_socket_connections);
-  SB_SUM_ONE_LL (tcp_readv_calls);
-  SB_SUM_ONE_LL (tcp_readv_intr);
-  SB_SUM_ONE_LL (tcp_readv_bytes);
-  SB_SUM_ONE_LL (tcp_writev_calls);
-  SB_SUM_ONE_LL (tcp_writev_intr);
-  SB_SUM_ONE_LL (tcp_writev_bytes);
-  SB_SUM_ONE_I (free_later_size);
-  SB_SUM_ONE_LL (free_later_total);
+  PRINT_I (inbound_connections);
+  PRINT_I (active_inbound_connections);
+  PRINT_I (active_client_connections);
+  PRINT_LL (inbound_connections_accepted);
 
-  SB_SUM_ONE_LL (accept_calls_failed);
-  SB_SUM_ONE_LL (accept_nonblock_set_failed);
-  SB_SUM_ONE_LL (accept_connection_limit_failed);
-  SB_SUM_ONE_LL (accept_rate_limit_failed);
-  SB_SUM_ONE_LL (accept_init_accepted_failed);
-  SB_SUM_ONE_LL (connections_failed_no_buffers);
-MODULE_STAT_FUNCTION_END
+  PRINT_I (listening_connections);
+  PRINT_LL (unused_connections_closed);
+  PRINT_I (ready_targets);
+  PRINT_I (allocated_targets);
+  PRINT_I (active_targets);
+  PRINT_I (inactive_targets);
+  PRINT_I (free_targets);
+  sb_printf (sb, "max_connections\t%d\n", max_connection_fd);
+  PRINT_I (active_special_connections);
+  PRINT_I (max_special_connections);
+  SBP_PRINT_I32 (max_accept_rate);
+  SBP_PRINT_DOUBLE (cur_accept_rate_remaining);
+  SBP_PRINT_I32 (max_connection);
+  SBP_PRINT_I32 (conn_generation);
+
+  PRINT_I (allocated_connections);
+  PRINT_I (allocated_outbound_connections);
+  PRINT_I (allocated_inbound_connections);
+  PRINT_I (allocated_socket_connections);
+  PRINT_LL (tcp_readv_calls);
+  PRINT_LL (tcp_readv_intr);
+  PRINT_LL (tcp_readv_bytes);
+  PRINT_LL (tcp_writev_calls);
+  PRINT_LL (tcp_writev_intr);
+  PRINT_LL (tcp_writev_bytes);
+  PRINT_I (free_later_size);
+  PRINT_LL (free_later_total);
+
+  PRINT_LL (accept_calls_failed);
+  PRINT_LL (accept_nonblock_set_failed);
+  PRINT_LL (accept_connection_limit_failed);
+  PRINT_LL (accept_rate_limit_failed);
+  PRINT_LL (accept_init_accepted_failed);
+  PRINT_LL (connections_failed_no_buffers);
+#undef PRINT_I
+#undef PRINT_LL
+  sb_printf (sb, "<<<<<<connections<<<<<<\tend\n");
+}
 
 void fetch_connections_stat (struct connections_stat *st) {
 #define COLLECT_I(__x)        st->__x = SB_SUM_I (__x);
@@ -181,8 +187,16 @@ void fetch_connections_stat (struct connections_stat *st) {
   COLLECT_I (outbound_connections);
   COLLECT_I (active_outbound_connections);
   COLLECT_I (ready_outbound_connections);
+  COLLECT_LL (outbound_connections_created);
+  COLLECT_LL (total_connect_failures);
+  COLLECT_I (inbound_connections);
+  COLLECT_I (active_inbound_connections);
+  st->active_client_connections = __atomic_load_n (&active_client_connections, __ATOMIC_RELAXED);
+  COLLECT_LL (inbound_connections_accepted);
+  COLLECT_I (listening_connections);
+  COLLECT_LL (unused_connections_closed);
   st->max_special_connections = max_special_connections;
-  st->active_special_connections = active_special_connections;
+  st->active_special_connections = __atomic_load_n (&active_special_connections, __ATOMIC_RELAXED);
   COLLECT_I (allocated_connections);
   COLLECT_I (allocated_outbound_connections);
   COLLECT_I (allocated_inbound_connections);
@@ -191,12 +205,15 @@ void fetch_connections_stat (struct connections_stat *st) {
   COLLECT_I (ready_targets);
   COLLECT_I (active_targets);
   COLLECT_I (inactive_targets);
+  COLLECT_I (free_targets);
   COLLECT_LL (tcp_readv_calls);
   COLLECT_LL (tcp_readv_intr);
   COLLECT_LL (tcp_readv_bytes);
   COLLECT_LL (tcp_writev_calls);
   COLLECT_LL (tcp_writev_intr);
   COLLECT_LL (tcp_writev_bytes);
+  COLLECT_I (free_later_size);
+  COLLECT_LL (free_later_total);
   COLLECT_LL (accept_calls_failed);
   COLLECT_LL (accept_nonblock_set_failed);
   COLLECT_LL (accept_rate_limit_failed);
@@ -523,6 +540,9 @@ int cpu_server_close_connection (connection_job_t C, int who) /* {{{ */ {
     MODULE_STAT->active_connections --;
   }
 
+  if (c->flags & C_PROXY_CLIENT) {
+    __atomic_sub_fetch (&active_client_connections, 1, __ATOMIC_RELAXED);
+  }
   if (c->flags & C_SPECIAL) {
     c->flags &= ~C_SPECIAL;
     int orig_special_connections = __sync_fetch_and_add (&active_special_connections, -1);
@@ -723,13 +743,16 @@ connection_job_t alloc_new_connection (int cfd, conn_target_job_t CTJ, listening
         CT->outbound_connections ++;
       }
     } else {
-      MODULE_STAT->inbound_connections_accepted ++;
       MODULE_STAT->allocated_inbound_connections ++;
       MODULE_STAT->inbound_connections ++;
       MODULE_STAT->active_inbound_connections ++;
       MODULE_STAT->active_connections ++;
     
       if (LCJ) {
+        if (LC->flags & C_PROXY_CLIENT) {
+          c->flags |= C_PROXY_CLIENT;
+          __atomic_add_fetch (&active_client_connections, 1, __ATOMIC_RELAXED);
+        }
         c->listening = LC->fd;
         c->listening_generation = LC->generation;
         if (LC->flags & C_NOQACK) {
@@ -1394,6 +1417,10 @@ int init_listening_connection_ext (int fd, conn_type_t *type, void *extra, int m
     assert (idx < MAX_SPECIAL_LISTEN_SOCKETS);
     special_socket[idx].fd = LC->fd; 
     special_socket[idx].generation = LC->generation; 
+  }
+
+  if (mode & SM_PROXY_CLIENT) {
+    LC->flags |= C_PROXY_CLIENT;
   }
 
   if (mode & SM_NOQACK) {

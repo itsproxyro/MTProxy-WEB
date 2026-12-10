@@ -84,6 +84,7 @@
 #define C_CONNECTED	0x2000000
 #define C_STOPWRITE	0x4000000
 #define C_IS_TLS	0x8000000
+#define C_PROXY_CLIENT	0x10000000
 
 #define C_PERMANENT (C_IPV6 | C_RAWMSG)
 /* for connection status */
@@ -300,6 +301,14 @@ struct connections_stat {
   int outbound_connections;
   int active_outbound_connections;
   int ready_outbound_connections;
+  long long outbound_connections_created;
+  long long total_connect_failures;
+  int inbound_connections;
+  int active_inbound_connections;
+  int active_client_connections;
+  long long inbound_connections_accepted;
+  int listening_connections;
+  long long unused_connections_closed;
   int active_special_connections;
   int max_special_connections;
   int allocated_connections;
@@ -310,12 +319,15 @@ struct connections_stat {
   int ready_targets;
   int active_targets;
   int inactive_targets;
+  int free_targets;
   long long tcp_readv_calls;
   long long tcp_readv_intr;
   long long tcp_readv_bytes;
   long long tcp_writev_calls;
   long long tcp_writev_intr;
   long long tcp_writev_bytes;
+  int free_later_size;
+  long long free_later_total;
   long long accept_calls_failed;
   long long accept_nonblock_set_failed;
   long long accept_rate_limit_failed;
@@ -348,6 +360,7 @@ int set_connection_timeout (connection_job_t C, double timeout);
 int clear_connection_timeout (connection_job_t C);
   
 int prepare_stats (char *buf, int size);
+int prepare_stats_with_connections (char *buf, int size, const struct connections_stat *connections);
 void fail_connection (connection_job_t C, int who);
 void fail_connection_no_buffers (connection_job_t C); // closes the connection, because the message buffer pool is exhausted
 extern void (*connections_no_buffers_callback) (void); // if set, invoked by fail_connection_no_buffers from any thread, so that the application can free buffers

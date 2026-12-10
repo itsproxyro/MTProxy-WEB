@@ -60,12 +60,28 @@ Also feel free to check out other options using `mtproto-proxy --help`.
 7. Set received tag with arguments: `-P <proxy tag>`
 8. Enjoy.
 
+## Browser statistics over HTTP
+
+Start native MTProxy with `--http-stats`. The dashboard installer uses Python 3.10 or later and systemd. It builds the dashboard server in C using the `libsqlite3-dev` package. From the checkout, use the native proxy's `-p` port.
+
+```bash
+sudo apt-get install -y libsqlite3-dev
+sudo python3 webproxy/webproxyctl.py stats enable --native-port 8888
+```
+
+With a native-only installation, open the printed `http://SERVER_IPV4:8080/stats/<key>/` link. The command detects the IPv4 address and samples the native proxy every 30 seconds. With WEB installed it configures the dashboard on the existing HTTPS domain. The native `/stats` listener stays on loopback.
+
+Use `stats enable-http` to run the independent HTTP dashboard on a server with WEB installed. Use its `--port` option to change the dashboard port or `--ip` to override IPv4 detection. If public detection is unavailable, the command uses the last configured address or the local IPv4 address. Allow inbound TCP to the dashboard port in your firewall if required. The dashboard URL key and statistics travel in cleartext over HTTP.
+
+Run `sudo python3 webproxy/webproxyctl.py stats link` to print the URL again. Run the enable command with `--rotate` to replace the URL key.
+
 ## Capacity and failure recovery
 
 - `-C` caps accepted client TCP connections across the `-H` listeners of each worker. `-C 0` disables that quota. Leave room below the effective `-c` ceiling for Telegram connections, statistics, and internal descriptors. `-c` is bounded by the compiled per-process ceiling of 65,536 descriptors and Linux `RLIMIT_NOFILE`.
 - `--msg-buffers-size` sets the message-buffer pool budget per process. Track buffer pressure, accepted client connections, and queue or network drops before tuning the value. Worker counts multiply the pool budget. The pool excludes kernel socket buffers and other process allocations.
-- In `-M` mode, the original process supervises the workers and a separate statistics process. A worker exit closes its own connections. The supervisor starts a replacement with a retry delay that grows from one second to at most 32 seconds across repeated failures. Send `SIGTERM` or `SIGINT` to the supervisor to stop the group. `/stats` reports `supervisor_pid`, `workers_running` and individual worker PIDs. Worker counters in aggregate statistics describe the current worker processes.
+- In `-M` mode, the original process supervises the workers and a separate statistics process. A worker exit closes its own connections. The supervisor starts a replacement with a retry delay that grows from one second to at most 32 seconds across repeated failures. Send `SIGTERM` or `SIGINT` to the supervisor to stop the group. `/stats` reports `supervisor_pid`, `workers_running` and individual worker PIDs. The connection section aggregates the current worker processes. `workers_sampled` shows how many workers contributed to the snapshot.
 - `--http-stats -p 8888` serves statistics on `127.0.0.1:8888`, including with `-6`. The `-6` option enables the dual-stack client listener. Outbound datacenter sockets use the address family of the configured target.
+- `active_client_connections` counts open TCP connections accepted on the `-H` listeners, including with `-C 0`. The loopback stats listener is excluded from this count. In single-process mode, the general `active_inbound_connections` counter also includes requests to the stats listener.
 - The number of simultaneous sockets and achievable throughput depend on client traffic, host limits, and usable link speed. Measure traffic and reconnect rate under the expected workload. TCP connections, WEB sessions, and individual users are different units.
 
 ## Random padding

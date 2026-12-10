@@ -230,8 +230,8 @@ static int sb_full (stats_buffer_t *sb) {
   return (sb->pos == sb->size - 1 && sb->buff[sb->pos]) || sb->pos >= sb->size;
 }
 
-void sb_prepare (stats_buffer_t *sb) {
-  sb->pos = prepare_stats (sb->buff, sb->size);
+void sb_prepare (stats_buffer_t *sb, const struct connections_stat *connections) {
+  sb->pos = prepare_stats_with_connections (sb->buff, sb->size, connections);
   if (sb_full (sb)) {
     sb_truncate (sb);
     return;

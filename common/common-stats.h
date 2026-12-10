@@ -78,7 +78,8 @@ void sb_init (stats_buffer_t *sb, char *buff, int size);
 void sb_alloc (stats_buffer_t *sb, int size);
 void sb_release (stats_buffer_t *sb);
 
-void sb_prepare (stats_buffer_t *sb);
+struct connections_stat;
+void sb_prepare (stats_buffer_t *sb, const struct connections_stat *connections);
 void sb_printf (stats_buffer_t *sb, const char *format, ...) __attribute__ ((format (printf, 2, 3)));
 void sb_memory (stats_buffer_t *sb, int flags);
 void sb_print_queries (stats_buffer_t *sb, const char *const desc, long long q);
