@@ -15,6 +15,8 @@ bash webproxy/build.sh
 
 `make` builds `objs/bin/mtproto-proxy`. The full build produces `mtproto-proxy`, `tproxy-server`, `mtproxy-stats` and `webproxyctl` under `webproxy/build/`. The native startup banner reports the local Git HEAD or `unknown-archive` for an extracted tree with no revision metadata. Removing `objs` deletes everything in it, so keep credentials outside the build tree.
 
+For a native-only setup with the standalone dashboard, use `make -C webproxy/relay stats` to build `mtproxy-stats` separately. It uses the OpenSSL and SQLite development libraries.
+
 ## Native proxy
 
 Use a writable checkout and replace `native.example.com` with your address. These commands reserve TCP 443 for Caddy. Reuse your existing 32-hex-digit client key when migrating. Keep the upstream key, client key and links private.
@@ -37,17 +39,15 @@ The final command stays in the foreground. Add `-P YOUR_32_HEX_TAG` before `--ae
 
 ## Browser statistics over HTTP
 
-From a second terminal in the checkout root, inspect the local source or enable the dashboard on a systemd host.
+After building the statistics binary, run this from the checkout root to start the standalone dashboard on a systemd host and print its private URL.
 
 ```bash
-curl -fsS http://127.0.0.1:8888/stats
-sudo ./webproxy/build/webproxyctl stats enable
-sudo ./webproxy/build/webproxyctl stats link
+sudo bash webproxy/stats.sh
 ```
 
-With WEB installed, `stats enable` uses the HTTPS site. On a native-only host it prints `http://SERVER_IPV4:8080/stats/<key>/`. The explicit `stats enable-http` command also works alongside WEB. Plain HTTP exposes the key in transit. Prefer HTTPS or a trusted network. Raw proxy listeners stay on loopback.
+New installations discover all native instances running with `--http-stats` and a separate `-p` port. The dashboard uses port 8080 by default. Rerunning the command prints the same private path and preserves the existing configuration and SQLite history. If the server is behind NAT, use the public address in the printed URL. Plain HTTP exposes the key in transit. Limit access to a trusted network.
 
-The first enable uses automatic discovery. Pin a native source with `--native-port 8888`. Subsequent enables keep that port. Pass `--native-port auto` to resume discovery, or `--rotate` to change the private URL. See [dashboard details](webproxy/README.md#dashboard) for sample semantics and the standalone listener options.
+For the HTTPS dashboard on a WEB deployment, see the [WEB dashboard guide](webproxy/README.md#dashboard). Raw statistics listeners remain on loopback.
 
 ## Capacity and failure recovery
 
