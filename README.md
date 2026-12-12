@@ -1,79 +1,53 @@
-# MTProxy
-Simple MTProto proxy. For the optional Telegram WEB proxy, run this from the project directory on a server with a DNS hostname pointing at it:
+# MTProxy-WEB
+
+Run the native MTProto proxy on its own or add Telegram WEB with a separate loopback backend, the C relay, Caddy and a public site. The optional C dashboard keeps hourly connection history in SQLite. See the [WEB operations guide](webproxy/README.md) for installation, upgrades, links, statistics and recovery.
+
+## Build on Debian or Ubuntu amd64
+
+Run from the checkout root. The native binary needs OpenSSL and zlib. The full build additionally needs the SQLite, json-c and libcurl development packages.
 
 ```bash
-sudo bash webproxy/start.sh webproxy.example.com
+sudo apt-get update
+sudo apt-get install -y build-essential git curl ca-certificates openssl libssl-dev zlib1g-dev libsqlite3-dev libjson-c-dev libcurl4-openssl-dev
+make -j "$(nproc)"
+bash webproxy/build.sh
 ```
 
-This installs Caddy, builds the native proxy and WEB relay from the included C source, chooses a public website, and prints the Telegram links after HTTPS is ready. See the [WEB Proxy guide](webproxy/README.md) for the private statistics dashboard, DNS, and upgrades.
+`make` builds `objs/bin/mtproto-proxy`. The full build produces `mtproto-proxy`, `tproxy-server`, `mtproxy-stats` and `webproxyctl` under `webproxy/build/`. The native startup banner reports the local Git HEAD or `unknown-archive` for an extracted tree with no revision metadata. Removing `objs` deletes everything in it, so keep credentials outside the build tree.
 
-## Building
-Install dependencies, you would need common set of tools for building from source, and development packages for `openssl` and `zlib`.
+## Native proxy
 
-On Debian/Ubuntu:
-```bash
-apt install git curl build-essential libssl-dev zlib1g-dev
-```
-On CentOS/RHEL:
-```bash
-yum install openssl-devel zlib-devel
-yum groupinstall "Development Tools"
-```
-
-Build from the extracted project directory. The binary will be in `objs/bin/mtproto-proxy`.
+Use a writable checkout and replace `native.example.com` with your address. These commands reserve TCP 443 for Caddy. Reuse your existing 32-hex-digit client key when migrating. Keep the upstream key, client key and links private.
 
 ```bash
-make && cd objs/bin
+umask 077
+mkdir -p "$HOME/mtproxy-config"
+curl -fsSL https://core.telegram.org/getProxySecret -o "$HOME/mtproxy-config/proxy-secret"
+curl -fsSL https://core.telegram.org/getProxyConfig -o "$HOME/mtproxy-config/proxy-multi.conf"
+test -s "$HOME/mtproxy-config/client-secret" || openssl rand -hex 16 > "$HOME/mtproxy-config/client-secret"
+SECRET=$(cat "$HOME/mtproxy-config/client-secret")
+SERVER=native.example.com
+printf 'tg://proxy?server=%s&port=8443&secret=%s\n' "$SERVER" "$SECRET"
+printf 'tg://proxy?server=%s&port=8443&secret=dd%s\n' "$SERVER" "$SECRET"
+./objs/bin/mtproto-proxy --check-config --aes-pwd "$HOME/mtproxy-config/proxy-secret" "$HOME/mtproxy-config/proxy-multi.conf"
+sudo ./objs/bin/mtproto-proxy -u nobody -p 8888 --http-stats -H 8443 -S "$SECRET" -M 0 --aes-pwd "$HOME/mtproxy-config/proxy-secret" "$HOME/mtproxy-config/proxy-multi.conf"
 ```
 
-If the build has failed, you should run `make clean` before building it again.
-
-## Running
-1. Obtain a secret, used to connect to telegram servers.
-```bash
-curl -s https://core.telegram.org/getProxySecret -o proxy-secret
-```
-2. Obtain current telegram configuration. It can change (occasionally), so we encourage you to update it once per day.
-```bash
-curl -s https://core.telegram.org/getProxyConfig -o proxy-multi.conf
-```
-3. Generate a secret to be used by users to connect to your proxy.
-```bash
-head -c 16 /dev/urandom | xxd -ps
-```
-4. Run `mtproto-proxy`:
-```bash
-./mtproto-proxy -u nobody -p 8888 --http-stats -H 443 -S <secret> --aes-pwd proxy-secret proxy-multi.conf
-```
-... where:
-- `nobody` is the username. `mtproto-proxy` calls `setuid()` to drop privileges.
-- `443` is the port, used by clients to connect to the proxy.
-- `-p 8888 --http-stats` enables the local statistics listener on `127.0.0.1:8888`. Use `curl --fail http://127.0.0.1:8888/stats` or `wget -qO- http://127.0.0.1:8888/stats`. With `-6`, client sockets can accept IPv6 while statistics still use IPv4 loopback.
-- `<secret>` is the secret generated at step 3. Also you can set multiple secrets: `-S <secret1> -S <secret2>`.
-- `proxy-secret` and `proxy-multi.conf` are obtained at steps 1 and 2.
-- Omit `-M` (or use `-M 0`) to run a single process. Each additional worker opens its own connections to Telegram. On a small server, start with a single process and add workers only if measured load requires them.
-
-Also feel free to check out other options using `mtproto-proxy --help`.
-
-5. Generate the link with following schema: `tg://proxy?server=SERVER_NAME&port=PORT&secret=SECRET` (or let the official bot generate it for you).
-6. Register your proxy with [@MTProxybot](https://t.me/MTProxybot) on Telegram.
-7. Set received tag with arguments: `-P <proxy tag>`
-8. Enjoy.
+The final command stays in the foreground. Add `-P YOUR_32_HEX_TAG` before `--aes-pwd` to use the tag issued by [@MTProxybot](https://t.me/MTProxybot). Add `-6` for dual-stack clients. Keep the original `-S` value for both native links. Request updated Telegram routes regularly and validate a new pair before replacing the live files.
 
 ## Browser statistics over HTTP
 
-Start native MTProxy with `--http-stats`. The dashboard installer uses Python 3.10 or later and systemd. It builds the dashboard server in C using the `libsqlite3-dev` package. From the checkout, enable automatic discovery of native proxy processes and their client and statistics ports.
+From a second terminal in the checkout root, inspect the local source or enable the dashboard on a systemd host.
 
 ```bash
-sudo apt-get install -y libsqlite3-dev
-sudo python3 webproxy/webproxyctl.py stats enable
+curl -fsS http://127.0.0.1:8888/stats
+sudo ./webproxy/build/webproxyctl stats enable
+sudo ./webproxy/build/webproxyctl stats link
 ```
 
-With a native-only installation, open the printed `http://SERVER_IPV4:8080/stats/<key>/` link. The command detects the IPv4 address and samples the native proxy every 30 seconds. With WEB installed it configures the dashboard on the existing HTTPS domain. Each discovered instance has its own card and raw statistics. Native history records the total when every discovered instance reports a complete sample. The native `/stats` listeners stay on loopback. Pass `--native-port` only to pin a single stats port.
+With WEB installed, `stats enable` uses the HTTPS site. On a native-only host it prints `http://SERVER_IPV4:8080/stats/<key>/`. The explicit `stats enable-http` command also works alongside WEB. Plain HTTP exposes the key in transit. Prefer HTTPS or a trusted network. Raw proxy listeners stay on loopback.
 
-Use `stats enable-http` to run the independent HTTP dashboard on a server with WEB installed. Use its `--port` option to change the dashboard port or `--ip` to override IPv4 detection. If public detection is unavailable, the command uses the last configured address or the local IPv4 address. Allow inbound TCP to the dashboard port in your firewall if required. The dashboard URL key and statistics travel in cleartext over HTTP.
-
-Run `sudo python3 webproxy/webproxyctl.py stats link` to print the URL again. Run the enable command with `--rotate` to replace the URL key.
+The first enable uses automatic discovery. Pin a native source with `--native-port 8888`. Subsequent enables keep that port. Pass `--native-port auto` to resume discovery, or `--rotate` to change the private URL. See [dashboard details](webproxy/README.md#dashboard) for sample semantics and the standalone listener options.
 
 ## Capacity and failure recovery
 
@@ -95,11 +69,36 @@ For an existing native proxy, keep the same options and append `--transport-prof
 
 For Fake TLS (`ee`), start a dedicated native proxy process with `-D DOMAIN` and a 16-byte `-S` secret. The link secret is `ee` followed by the original secret in hex and then the domain encoded in hex. The process becomes TLS-transport only. Use a separate proxy process for bare and `dd` links. Use an HTTPS origin you operate for `DOMAIN` and keep it separate from the proxy address to avoid a fallback loop. Run Fake TLS with `-M 0` so the replay cache is shared by every connection on that instance.
 
-The local regression suite uses a synthetic client and datacenter. Run it as a non-root user with Python 3 and the `cryptography` package installed.
+### Dedicated native ee listener
+
+In a separate terminal, use an HTTPS origin you operate. Keep the client key from the native setup. The TLS-only process below uses its own client and stats ports.
 
 ```bash
-python3 tests/transport_loopback.py objs/bin/mtproto-proxy --profile standard
-python3 tests/transport_loopback.py objs/bin/mtproto-proxy --profile adaptive
+SERVER=native.example.com
+ORIGIN=origin.example.com
+SECRET=$(cat "$HOME/mtproxy-config/client-secret")
+DOMAIN_HEX=$(printf '%s' "$ORIGIN" | od -An -tx1 -v | tr -d ' \n')
+printf 'tg://proxy?server=%s&port=9443&secret=ee%s%s\n' "$SERVER" "$SECRET" "$DOMAIN_HEX"
+sudo ./objs/bin/mtproto-proxy -u nobody -p 8889 --http-stats -H 9443 -S "$SECRET" -D "$ORIGIN" -M 0 --aes-pwd "$HOME/mtproxy-config/proxy-secret" "$HOME/mtproxy-config/proxy-multi.conf"
+```
+
+## Reproducible local checks
+
+Use a non-root account, the development packages above, Node.js 18 or later and the standard Linux build tools. Node is used only for tests. The core checks exercise encrypted local PING/PONG, replays, worker replacement, a dedicated localhost `-D` handshake, WEB vectors, queue accounting and SQLite. The optional IPv6 test opens the normal dual-stack listener on an ephemeral port. Run it on an isolated host.
+
+```bash
+bash tests/check.sh
+node tests/loopback.mjs . --ipv6
+node tests/loopback.mjs . --bench
+bash tests/frames.sh .
+bash tests/stats-bench.sh .
+```
+
+The deployment check also requires Bash, util-linux, jq, the sqlite3 CLI, systemd-analyze, Caddy 2.11 and unprivileged user and mount namespaces. Use a disposable Linux test machine with free test ports in the 32000–32999 range and 18182. The standalone HTTP dashboard briefly listens on all IPv4 interfaces. The test mounts private copies of `/etc`, `/opt` and `/run`. A service harness replaces systemctl, APT, Telegram downloads and upstream readiness. Caddy serves local TLS using its test CA. No Telegram account or external DC is required.
+
+```bash
+bash tests/no-python.sh --deploy
+TEST_FRESH_DD=1 bash tests/no-python.sh --deploy
 ```
 
 ## Systemd example configuration

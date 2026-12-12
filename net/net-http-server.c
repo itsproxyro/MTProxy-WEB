@@ -142,7 +142,7 @@ static inline char *http_get_error_msg_text (int *code) {
     return "OK";
   }
   switch (*code) {
-    /* python generated from old array */
+    /* generated from old array */
     case 201: return "Created";
     case 202: return "Accepted";
     case 204: return "No Content";
@@ -689,7 +689,7 @@ static char dows [] = "SunMonTueWedThuFriSatEar";
 int dd [] =
 {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
 
-void gen_http_date (char date_buffer[29], int time) {
+void gen_http_date (char date_buffer[30], int time) {
   int day, mon, year, hour, min, sec, xd, i, dow;
   if (time < 0) time = 0;
   sec = time % 60;
@@ -736,6 +736,7 @@ void gen_http_date (char date_buffer[29], int time) {
       dows + dow * 3, day, months + mon * 3, year,
       hour, min, sec);
   date_buffer[28] = 'T';
+  date_buffer[29] = '\0';
 }
 
 int gen_http_time (char *date_buffer, int *time) {

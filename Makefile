@@ -2,9 +2,9 @@ OBJ	=	objs
 DEP	=	dep
 EXE = ${OBJ}/bin
 
-COMMIT := $(shell git log -1 --pretty=format:"%H" 2>/dev/null)
+COMMIT := $(shell git rev-parse --show-toplevel 2>/dev/null | grep -Fxq -- "$$(pwd -P)" && git log -1 --pretty=format:"%H" 2>/dev/null)
 ifeq ($(COMMIT),)
-COMMIT := 96cfd2faeeb6f0c98a79b5d2c5f1dc94fdff3806-web
+COMMIT := unknown-archive
 endif
 
 ARCH =
@@ -104,3 +104,10 @@ clean:
 
 force-clean: clean
 
+# Only this object embeds COMMIT. Rebuild it after a checkout even if its
+# source timestamp did not change.
+.PHONY: revision-check
+${OBJ}/mtproto/mtproto-proxy.o: ${OBJ}/revision
+${OBJ}/revision: revision-check | ${OBJ}
+	@printf '%s\n' '$(COMMIT)' > $@.tmp
+	@cmp -s $@.tmp $@ && rm $@.tmp || mv -f $@.tmp $@

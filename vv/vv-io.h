@@ -26,7 +26,7 @@
 #define PID_PRINT_STR "[" IP_PRINT_STR ":%d:%d:%d]"
 #define IP_PRINT_STR "%d.%d.%d.%d"
 
-#define PID_TO_PRINT(a) IP_TO_PRINT((a)->ip), (int)(a)->port, (int)(a)->pid, (a)->utime
+#define PID_TO_PRINT(a) IP_TO_PRINT((a)->ip), (int)(unsigned short)(a)->port, (int)(a)->pid, (a)->utime
 #define IP_TO_PRINT(a) ((a) >> 24) & 0xff, ((a) >> 16) & 0xff, ((a) >> 8) & 0xff, (a) & 0xff
 
 #define IPV6_PRINT_STR "%s"
