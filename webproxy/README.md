@@ -1,0 +1,151 @@
+# Telegram WEB Proxy
+
+Caddy terminates HTTPS on a dedicated hostname. The C relay forwards logical streams to a separate MTProxy backend on loopback. Existing native proxy instances and `tg://proxy` URLs can continue using their existing listeners. Keep client links, dashboard URLs and configuration backups private.
+
+## Start WEB
+
+Use Debian or Ubuntu amd64 with systemd, APT and a local filesystem that supports atomic directory exchange. The server needs access to Telegram, package repositories and its certificate authority. Point the hostname's A record directly at your public IPv4. Any AAAA record must reach the same server. Reserve TCP 80 and 443 for Caddy. If a native listener already occupies port 443, use a separate host or move that listener and update its links.
+
+Run this from the checkout root with your own hostname. Omit `--enable-dd` to install only the default plain profile.
+
+```bash
+sudo bash webproxy/start.sh webproxy.example.com --theme privacy --enable-dd
+```
+
+On first start the command checks DNS, detects NAT, prepares dependencies, builds the programs, installs services and waits for the site over trusted HTTPS before printing links. Use `--public-ip PUBLIC_IPV4` or `--nat-info LOCAL_IPV4:PUBLIC_IPV4` to override address detection. The default HTTPS wait is 90 seconds. Set `--https-wait SECONDS` to a value from 1 to 600.
+
+The bundled sites are `stillwater`, `formline`, `signal-room` and `privacy`. If you omit `--theme` a theme is selected at random on first start. All assets are local. See [sites and credits](sites/README.md).
+
+Rerun start without overrides to start an existing deployment or retry a certificate check. The installed hostname, site, settings and secrets are retained.
+
+```bash
+sudo bash webproxy/start.sh webproxy.example.com
+sudo /opt/mtproxy-web/bin/webproxyctl check --public
+```
+
+## Prepare and use an existing website
+
+For a custom site, use the following sequence on a fresh host. The first line runs `prepare`, installs Caddy if needed, and builds the four programs. The second copies your static site, which must contain `index.html`. Use `--site-upstream http://127.0.0.1:3000` in place of `--site-dir` to forward to a local HTTP origin.
+
+```bash
+sudo bash webproxy/install.sh
+sudo ./webproxy/build/webproxyctl install --domain webproxy.example.com --site-dir /srv/webproxy-public --enable-dd
+sudo /opt/mtproxy-web/bin/webproxyctl check --public
+```
+
+| Install option | Purpose |
+| --- | --- |
+| `--caddyfile /path/to/Caddyfile` | Active Caddyfile, normally `/etc/caddy/Caddyfile` |
+| `--caddy-admin 127.0.0.1:2019` | Caddy admin address |
+| `--ports 18180 18181 12398` | Relay, admin and backend loopback ports |
+| `--stats-port 18888` | Exact backend statistics port. Automatic selection tries 8888 and then 18888. |
+| `--nat-info LOCAL_IPV4:PUBLIC_IPV4` | Explicit NAT mapping for the backend |
+| `--carrier https` | Initial carrier mode |
+| `--proxy-tag TAG` | 32 hexadecimal digits issued by [@MTProxybot](https://t.me/MTProxybot) |
+
+The installer validates the candidate Caddyfile before activation. Supply any environment variables used by your Caddyfile. Keep the request-read timeout above the relay's 25-second long poll. Exclude bridge query strings and authorization headers from logs.
+
+## Upgrade
+
+Use the updated checkout, including its new controller and systemd templates. Keep a private backup of your installation and SQLite state before upgrading. The full build explicitly requires the SQLite, json-c and libcurl development packages.
+
+```bash
+sudo apt-get update
+sudo apt-get install -y build-essential git curl ca-certificates openssl libssl-dev zlib1g-dev libsqlite3-dev libjson-c-dev libcurl4-openssl-dev
+bash webproxy/build.sh
+sudo ./webproxy/build/webproxyctl upgrade --enable-dd
+sudo systemctl cat mtproxy-web-refresh.service
+sudo systemctl status mtproxy-web-refresh.timer --no-pager
+sudo /opt/mtproxy-web/bin/webproxyctl check --public
+```
+
+Omit `--enable-dd` to keep the existing set of profiles. Upgrades retain the plain key, token key, dashboard keys, SQLite history, ports, NAT mapping, sponsor tag, selected site and Caddy configuration. Optional changes are `--theme NAME`, `--stats-port PORT`, `--proxy-tag TAG` and `--clear-proxy-tag`. Use `-P TAG` on start to set a sponsor tag. The launcher passes `WEB_PROXY_TAG` to the WEB backend with `-P`.
+
+Upgrade installs the compiled controller, migrates the backend credentials and replaces the installed refresh service. The original timer retains its schedule. Its service now runs `/opt/mtproxy-web/bin/webproxyctl refresh`. The controller validates staged settings, restarts the services and checks readiness. WEB clients reconnect. Existing dashboard services use `mtproxy-stats` directly. On a handled failure the controller restores the prior files and service states. Keep an independent backup for machine failure or a forced kill during software upgrade.
+
+## Links and readiness
+
+```bash
+sudo /opt/mtproxy-web/bin/webproxyctl link --secret-mode plain
+sudo /opt/mtproxy-web/bin/webproxyctl link --secret-mode dd
+sudo /opt/mtproxy-web/bin/webproxyctl check
+sudo /opt/mtproxy-web/bin/webproxyctl check --public
+sudo journalctl -u mtproxy-web-backend -u mtproxy-web-relay -n 50 --no-pager
+```
+
+Each enabled profile prints both `tg://webproxy` and `https://t.me/webproxy`. Plain is the default. On an existing plain deployment, run `upgrade --enable-dd` once to add dd. Both links use the same backend and 16-byte `-S` key. The relay derives the dd bridge capability from all 17 bytes, including the initial `dd` byte. A 16-byte key beginning with `dd` or `ee` remains a plain key. Profiles accept hex and canonical Base64URL with correct padding or no padding. WEB rejects Fake-TLS secrets. See the [dedicated native ee listener](../README.md#dedicated-native-ee-listener).
+
+The relay serves `/healthz` and `/readyz` on its loopback admin port. Readiness checks the backend listener and upstream RPC readiness for configured profiles. Manually managed profiles need `backend_stats` set to the backend's loopback stats address and `--http-stats -p PORT` on that backend. The controller also checks fresh backend counters. The public check adds trusted HTTPS. To verify end-to-end traffic, open each link in a WEB-capable Telegram client and send and receive a file.
+
+## Dashboard
+
+Run these commands after WEB installation or upgrade. Each native process needs `--http-stats` and its own `-p` port.
+
+```bash
+sudo /opt/mtproxy-web/bin/webproxyctl stats enable
+sudo /opt/mtproxy-web/bin/webproxyctl stats link
+```
+
+The browser URL is `https://webproxy.example.com/stats/<key>/`. The key grants access to the raw reports as well as the dashboard. Use `--rotate` with the relevant enable command to replace it. Custom Caddy installations can pass `--caddyfile` and `--caddy-admin`. The public site and the private dashboard share Caddy. Raw statistics and relay administration remain on loopback.
+
+Automatic discovery is the initial choice. The first command below pins one native listener. Rerunning enable without a port preserves the pin. The last command explicitly resumes automatic discovery.
+
+```bash
+sudo /opt/mtproxy-web/bin/webproxyctl stats enable --native-port 8888
+sudo /opt/mtproxy-web/bin/webproxyctl stats enable
+sudo /opt/mtproxy-web/bin/webproxyctl stats enable --native-port auto
+```
+
+To also request an HTTPS route on a public IPv4 address, add `--ip PUBLIC_IPV4`. Short-lived IP certificates require Caddy 2.11 or later and public TCP 80. The optional `--update-caddy` flag allows an update of packaged Caddy using its signed APT repository. The domain route works while the IP certificate is being issued.
+
+For standalone HTTP, use the checkout controller on a native-only machine or the installed controller alongside WEB. The HTTP dashboard listens on all IPv4 interfaces. The optional `--ip` selects the address printed in its URL. Restrict access to trusted networks because HTTP exposes the secret path in transit. The port and native pin persist across enables. On native-only hosts `stats enable` also selects standalone mode.
+
+```bash
+sudo ./webproxy/build/webproxyctl stats enable-http --port 8080 --native-port 8888
+sudo ./webproxy/build/webproxyctl stats link
+sudo ./webproxy/build/webproxyctl stats enable-http --native-port auto
+```
+
+Both service units run the C `mtproxy-stats` executable with `--config` and `--assets`, a systemd credential named `dashboard.key`, and a persistent state directory. The HTTPS service also reads `--backend-env`.
+
+- Native and WEB Backend show open client TCP connections first. A client can hold several connections. Upstream sockets, WEB Relay sessions and streams are independent counters.
+- The current UTC hour and 23 prior hours show sample mean, sampled peak, sample count and missing 30-second intervals. Missing slots include downtime and time before collection began. Earlier hourly records use their stored counts. Each new slot is recorded at most once per source, including across restarts.
+- A complete zero is a sample. Worker counts must match the configured total. Incomplete reports are unavailable. A partial native total is excluded from history.
+- Failure deltas compare successive successful source reports. The relay reports stream rejections. Last increase is the time a change was observed. Counter decreases, worker replacement and process changes reset the baseline. These observations and last successful updates live in memory. Hourly connections persist in SQLite.
+
+## Carrier and limits
+
+`https` is the compatibility default. The other choices are `https-lanes`, `websocket` and `websocket-lanes`. Switching restarts the relay and keeps existing links.
+
+```bash
+sudo /opt/mtproxy-web/bin/webproxyctl carrier https-lanes
+sudo /opt/mtproxy-web/bin/webproxyctl carrier https
+```
+
+The optional `max_sessions` setting in `/etc/mtproxy-web/relay.json` defaults to 128 and accepts 1 through 1024. Restart the relay after editing. At the limit, new sessions receive HTTP 503 with `Retry-After: 1`. The relay allows 128 streams per session, 4096 streams globally and 1024 HTTP or WebSocket peers. Each stream uses one backend TCP socket. An HTTP origin can use additional sockets. The relay unit reserves 16,384 descriptors. Accounted carrier buffers are limited to 32 MiB per session and 512 MiB globally. Monitor `tproxy_sessions_active`, `tproxy_streams_active` and `tproxy_buffered_bytes` before raising limits.
+
+## Refresh and rollback
+
+The daily timer uses the same command as manual refresh. Run rollback only to restore the previous Telegram routes and upstream key after a changed refresh.
+
+```bash
+sudo /opt/mtproxy-web/bin/webproxyctl refresh
+sudo /opt/mtproxy-web/bin/webproxyctl rollback
+sudo /opt/mtproxy-web/bin/webproxyctl check
+```
+
+Both downloads are staged and checked together with the native `--check-config --aes-pwd` parser. A directory exchange switches the pair. Systemd loads one credential containing both files, so a concurrent start sees a single generation. A running backend restarts and must become ready. If it fails, the previous pair is restored and rechecked. A stopped backend loads the pair on its next start.
+
+The last confirmed pair is retained under `/etc/mtproxy-web/telegram.previous`. If refresh is killed during activation, rerun `refresh` to recover an outstanding transaction. When it reports recovery, run it again to retry the download. The rollback command applies to Telegram credentials only. Software upgrades have their own automatic rollback on handled errors.
+
+## Stop WEB
+
+Remove only the exact line `import /etc/mtproxy-web/Caddyfile` from the active Caddyfile, validate and reload it, then disable the installed WEB units. Omit the stats service if unused. The original snapshot is at `/etc/mtproxy-web/Caddyfile.before`.
+
+```bash
+sudo caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+sudo caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
+sudo systemctl disable --now mtproxy-web-stats.service mtproxy-web-refresh.timer mtproxy-web-relay.service mtproxy-web-backend.service
+```
+
+See [runnable local checks](../README.md#reproducible-local-checks), [relay details](relay/README.md) and the [pinned WEB protocol](https://github.com/telegramdesktop/tproxy-server/blob/c8adb8b7c6b7fc46c12ae3acb68be9070c26a8e8/PROTOCOL.md).

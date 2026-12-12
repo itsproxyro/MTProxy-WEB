@@ -1,0 +1,28 @@
+[Unit]
+Description=MTProxy backend for Telegram WEB Proxy
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+EnvironmentFile=/etc/mtproxy-web/backend.env
+LoadCredential=client-secret:/etc/mtproxy-web/client-secret
+LoadCredential=telegram.bundle:/etc/mtproxy-web/telegram/bundle
+RuntimeDirectory=mtproxy-web-backend
+RuntimeDirectoryMode=0700
+ExecStart=/opt/mtproxy-web/bin/run-backend.sh
+Restart=on-failure
+RestartSec=3s
+LimitNOFILE=65552
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
