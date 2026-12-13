@@ -25,6 +25,17 @@
           <p id="last-sample" role="status">Loading statistics…</p>
         </div>
       </div>
+      <section class="card ip-stats" id="native-client-ips" aria-labelledby="client-ips-title" hidden>
+        <div class="card-title"><h2 id="client-ips-title">Native client IPs</h2></div>
+        <p class="source-caption">Each address counts once in the total. Two-way traffic means an open TCP socket has received data and its sent data has been acknowledged.</p>
+        <p class="source-caption" id="client-ips-status"></p>
+        <div class="history-scroll" id="client-ips-table" hidden>
+          <table>
+            <thead><tr><th scope="col">Client port</th><th scope="col">IPs with two-way traffic</th><th scope="col">All connected IPs</th></tr></thead>
+            <tbody id="client-ips-rows"></tbody>
+          </table>
+        </div>
+      </section>
       <section id="services" aria-label="Service status">
         <div class="service-grid" id="service-grid"></div>
         <template id="service-card">

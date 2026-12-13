@@ -47,6 +47,8 @@ sudo bash webproxy/stats.sh
 
 New installations discover all native instances running with `--http-stats` and a separate `-p` port. The dashboard uses port 8080 by default. Rerunning the command prints the same private path and preserves the existing configuration and SQLite history. If the server is behind NAT, use the public address in the printed URL. Plain HTTP exposes the key in transit. Limit access to a trusted network.
 
+The dashboard shows unique connected client IPs by native listener port and a deduplicated total. The two-way count includes IPs with at least one established socket that has exchanged TCP payload in both directions. Rebuild with `make -C webproxy/relay stats` and rerun `webproxy/stats.sh` to update an existing standalone dashboard.
+
 For the HTTPS dashboard on a WEB deployment, see the [WEB dashboard guide](webproxy/README.md#dashboard). Raw statistics listeners remain on loopback.
 
 ## Capacity and failure recovery

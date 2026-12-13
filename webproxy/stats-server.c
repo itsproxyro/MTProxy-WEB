@@ -1,5 +1,6 @@
 /* Standalone dashboard for loopback MTProxy and WEB relay statistics. */
 #include "mongoose.h"
+#include "stats-client-ips.h"
 #include "stats-discovery.h"
 
 #include <ctype.h>
@@ -7,8 +8,10 @@
 #include <limits.h>
 #include <locale.h>
 #include <openssl/crypto.h>
+#include <pthread.h>
 #include <signal.h>
 #include <sqlite3.h>
+#include <stdatomic.h>
 #include <wchar.h>
 
 #define KEY_SIZE 43
@@ -109,6 +112,10 @@ struct dashboard {
   struct native_instance *native;
   size_t native_count;
   const char *native_error;
+  struct client_ip_sample *client_ips, *client_ips_job;
+  pthread_t client_ips_thread;
+  atomic_bool client_ips_done;
+  uint64_t next_client_ips;
   struct mg_str assets[sizeof(asset_types) / sizeof(*asset_types)];
   struct history history[HISTORY_HOURS][2];
   char key[KEY_SIZE + 1], db_path[PATH_MAX];
@@ -442,6 +449,63 @@ static struct native_total total_native(const struct dashboard *app) {
   return total;
 }
 
+static void *run_client_ips(void *context) {
+  struct dashboard *app = context;
+  collect_client_ips(app->client_ips_job);
+  atomic_store(&app->client_ips_done, true);
+  return NULL;
+}
+
+static void start_client_ips(struct dashboard *app, uint64_t now) {
+  bool ports[UINT16_MAX + 1] = {false};
+  size_t count = 0;
+  for (size_t i = 0; i < app->native_count; i++) {
+    const struct native_proxy *proxy = &app->native[i].proxy;
+    for (size_t j = 0; j < proxy->client_port_count; j++) {
+      unsigned port = proxy->client_ports[j];
+      if (!ports[port]) {
+        ports[port] = true;
+        count++;
+      }
+    }
+  }
+  if (app->client_ips) {
+    bool same = app->client_ips->count == count;
+    for (size_t i = 0; same && i < count; i++) same = ports[app->client_ips->ports[i].port];
+    if (!same) {
+      free(app->client_ips);
+      app->client_ips = NULL;
+      app->next_client_ips = 0;
+    }
+  }
+  if (!count || app->client_ips_job || now < app->next_client_ips) return;
+  app->next_client_ips = now + SAMPLE_MS;
+
+  struct client_ip_sample *sample = calloc(1, sizeof(*sample) + count * sizeof(sample->ports[0]));
+  if (!sample) return;
+  sample->count = count;
+  size_t next = 0;
+  for (unsigned port = 1; port <= UINT16_MAX; port++) {
+    if (ports[port]) sample->ports[next++].port = port;
+  }
+  app->client_ips_job = sample;
+  atomic_store(&app->client_ips_done, false);
+  if (pthread_create(&app->client_ips_thread, NULL, run_client_ips, app)) {
+    free(app->client_ips_job);
+    app->client_ips_job = NULL;
+  }
+}
+
+static void poll_client_ips(struct dashboard *app) {
+  if (app->client_ips_job && atomic_load(&app->client_ips_done)) {
+    pthread_join(app->client_ips_thread, NULL);
+    free(app->client_ips);
+    app->client_ips = app->client_ips_job;
+    app->client_ips_job = NULL;
+    app->cache_until = 0;
+  }
+}
+
 static void start_sample(struct dashboard *app, uint64_t now) {
   int web_port = app->native_only ? 0 : app->env_path ? web_port_from_env(app->env_path) : app->web_port;
   app->sampling = true;
@@ -623,6 +687,29 @@ static void write_report(FILE *out, const struct report *report, const struct ob
   write_json_string(out, report->raw);
 }
 
+static void write_client_ips(FILE *out, const struct dashboard *app) {
+  const struct client_ip_sample *sample = app->client_ips;
+  fputs(",\"nativeClientIps\":", out);
+  if (!sample) {
+    fputs(app->client_ips_job ? "{\"available\":false,\"reason\":\"sampling\"}" : "null", out);
+    return;
+  }
+  if (!sample->available) {
+    fputs("{\"available\":false,\"reason\":\"socket_stats\"}", out);
+    return;
+  }
+  char sampled[32];
+  utc_time(sample->sampled_at, sampled);
+  fprintf(out, "{\"available\":true,\"sampledAt\":\"%s\",\"unique\":%zu,\"twoWay\":%zu,\"ports\":[",
+          sampled, sample->total.unique, sample->total.two_way);
+  for (size_t i = 0; i < sample->count; i++) {
+    const struct client_ip_port *port = &sample->ports[i];
+    fprintf(out, "%s{\"port\":%u,\"unique\":%zu,\"twoWay\":%zu}", i ? "," : "", (unsigned) port->port,
+            port->clients.unique, port->clients.two_way);
+  }
+  fputs("]}", out);
+}
+
 static void serialize(struct dashboard *app, time_t sampled, struct native_total native) {
   char *json = NULL;
   size_t length = 0;
@@ -674,7 +761,9 @@ static void serialize(struct dashboard *app, time_t sampled, struct native_total
     write_report(out, report, native_observation(app, instance));
     fputc('}', out);
   }
-  fputs("],\"history\":", out);
+  fputc(']', out);
+  write_client_ips(out, app);
+  fputs(",\"history\":", out);
   if (app->history_available) {
     fputc('[', out);
     for (int i = 0; i < HISTORY_HOURS; i++) {
@@ -805,6 +894,7 @@ static bool report_pending(struct report *report, uint64_t now) {
 
 static void poll_stats(struct dashboard *app) {
   uint64_t now = mg_millis();
+  poll_client_ips(app);
   if (!app->sampling && *app->db_path && now >= app->next_history) start_sample(app, now);
   if (!app->sampling) return;
   bool pending = report_pending(&app->web, now);
@@ -816,6 +906,7 @@ static void poll_stats(struct dashboard *app) {
   if (pending) return;
 
   remove_web_instance(app);
+  start_client_ips(app, now);
   struct native_total native = total_native(app);
   time_t sampled = time(NULL);
   if (*app->db_path && now >= app->next_history) {
@@ -836,6 +927,7 @@ static void poll_stats(struct dashboard *app) {
 int main(int argc, char **argv) {
   const char *config = NULL, *assets = NULL;
   struct dashboard app = {0};
+  atomic_init(&app.client_ips_done, false);
   for (int i = 1; i + 1 < argc; i += 2) {
     if (!strcmp(argv[i], "--config")) config = argv[i + 1];
     else if (!strcmp(argv[i], "--assets")) assets = argv[i + 1];
@@ -866,6 +958,9 @@ int main(int argc, char **argv) {
     mg_mgr_poll(&app.mgr, 100);
   }
   mg_mgr_free(&app.mgr);
+  if (app.client_ips_job) pthread_join(app.client_ips_thread, NULL);
+  free(app.client_ips_job);
+  free(app.client_ips);
   clear_native(&app);
   free((void *) app.web.raw.buf);
   free((void *) app.relay.raw.buf);

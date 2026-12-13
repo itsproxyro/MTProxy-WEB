@@ -80,12 +80,13 @@ dd { font-size: clamp(1.13rem, 2.4vw, 1.62rem); font-weight: 700; letter-spacing
 .diagnostics { border-top: 1px solid var(--border); padding-top: .8rem; }
 .diagnostics summary { cursor: pointer; color: var(--muted); font-size: .86rem; }
 .relay, .history, .raw { margin-top: 1rem; }
+.ip-stats { margin-bottom: 1rem; }
 .relay-metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); margin-top: .9rem; }
 .history-scroll { max-height: 24rem; overflow: auto; margin-top: .9rem; }
-.history table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: .83rem; font-variant-numeric: tabular-nums; }
-.history thead { position: sticky; top: 0; background: var(--surface); }
-.history th, .history td { border-bottom: 1px solid var(--border); padding: .5rem; text-align: center; }
-.history th[scope="row"], .history th[rowspan] { text-align: start; white-space: nowrap; }
+.history-scroll table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: .83rem; font-variant-numeric: tabular-nums; }
+.history-scroll thead { position: sticky; top: 0; background: var(--surface); }
+.history-scroll th, .history-scroll td { border-bottom: 1px solid var(--border); padding: .5rem; text-align: center; }
+.history-scroll th[scope="row"], .history-scroll th[rowspan] { text-align: start; white-space: nowrap; }
 .history tbody th { font-weight: 500; }
 .raw-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; margin-block: 1rem; }
 .raw-toolbar select { max-width: 100%; }

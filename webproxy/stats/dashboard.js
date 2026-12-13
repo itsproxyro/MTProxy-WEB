@@ -145,6 +145,28 @@ function renderHistory(history, nativeOnly) {
   }));
 }
 
+function renderClientIps(report) {
+  select("#native-client-ips").hidden = !report;
+  if (!report) return;
+  select("#client-ips-table").hidden = !report.available;
+  select("#client-ips-status").textContent = report.available ? "Sampled " + timestamp(report.sampledAt)
+    : report.reason === "sampling" ? "Collecting a TCP socket sample…" : "TCP socket statistics are unavailable.";
+  if (!report.available) return;
+  select("#client-ips-rows").replaceChildren(...[report, ...report.ports].map(source => {
+    const row = document.createElement("tr");
+    const label = document.createElement("th");
+    label.scope = "row";
+    label.textContent = source.port ? ":" + source.port : "All native ports";
+    row.append(label);
+    for (const value of [source.twoWay, source.unique]) {
+      const numberCell = document.createElement("td");
+      numberCell.textContent = format(value);
+      row.append(numberCell);
+    }
+    return row;
+  }));
+}
+
 function renderRelay(source) {
   const card = select("#relay");
   lastSeen(card, source);
@@ -250,6 +272,7 @@ async function refresh() {
     if (!response.ok) throw Error("The statistics request failed.");
     const data = await response.json();
     const nativeOnly = data.nativeOnly === true;
+    renderClientIps(data.nativeClientIps);
     renderServices(data, nativeOnly);
     select("#relay").hidden = nativeOnly;
     if (!nativeOnly) renderRelay(data.sources.relay);
