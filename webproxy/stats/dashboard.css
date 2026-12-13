@@ -75,10 +75,11 @@ dd.timestamp { font-size: 1rem; letter-spacing: normal; font-variant-numeric: ta
 .metrics { margin-top: 1rem; }
 dt { color: var(--muted); font-size: .84rem; }
 dd { font-size: clamp(1.13rem, 2.4vw, 1.62rem); font-weight: 700; letter-spacing: -.022em; margin-top: .17rem; overflow-wrap: anywhere; }
-.client-metric { margin-block: 1.2rem; }
+.ip-overview { display: flex; flex-wrap: wrap; align-items: baseline; gap: .65rem 2rem; margin-block: 1rem; }
 .client-metric dd { color: var(--accent); font-size: clamp(2.2rem, 5vw, 3.2rem); line-height: 1.15; }
 .diagnostics { border-top: 1px solid var(--border); padding-top: .8rem; }
 .diagnostics summary { cursor: pointer; color: var(--muted); font-size: .86rem; }
+.native-capacity, .summary { margin-top: .9rem; }
 .relay, .history, .raw { margin-top: 1rem; }
 .ip-stats { margin-bottom: 1rem; }
 .relay-metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); margin-top: .9rem; }

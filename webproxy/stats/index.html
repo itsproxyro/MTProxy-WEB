@@ -19,22 +19,35 @@
     </header>
     <main>
       <div class="page-heading">
-        <div><h1>Proxy status</h1><p>Live client connections, hourly activity and service diagnostics.</p></div>
+        <div><h1>Proxy status</h1><p>Connected client IPs, TCP capacity and hourly samples.</p></div>
         <div class="refresh">
           <button type="button" class="button" id="refresh"><span aria-hidden="true">↻</span> Refresh</button>
           <p id="last-sample" role="status">Loading statistics…</p>
         </div>
       </div>
       <section class="card ip-stats" id="native-client-ips" aria-labelledby="client-ips-title" hidden>
-        <div class="card-title"><h2 id="client-ips-title">Native client IPs</h2></div>
-        <p class="source-caption">Each address counts once in the total. Two-way traffic means an open TCP socket has received data and its sent data has been acknowledged.</p>
-        <p class="source-caption" id="client-ips-status"></p>
-        <div class="history-scroll" id="client-ips-table" hidden>
-          <table>
-            <thead><tr><th scope="col">Client port</th><th scope="col">IPs with two-way traffic</th><th scope="col">All connected IPs</th></tr></thead>
-            <tbody id="client-ips-rows"></tbody>
-          </table>
+        <div class="card-title">
+          <h2 id="client-ips-title">Native client IPs</h2>
+          <p class="source-caption" id="client-ips-status"></p>
         </div>
+        <div id="client-ips-overview" hidden>
+          <dl class="ip-overview">
+            <div class="client-metric"><dt>IPs with two-way traffic</dt><dd id="client-ips-two-way"></dd></div>
+            <div><dt>All connected IPs</dt><dd id="client-ips-all"></dd></div>
+          </dl>
+          <p class="source-caption">Each IP counts once across native ports. Two-way traffic means an open connection has carried data in both directions.</p>
+          <div class="history-scroll">
+            <table>
+              <thead><tr><th scope="col">Client port</th><th scope="col">IPs with two-way traffic</th><th scope="col">All connected IPs</th></tr></thead>
+              <tbody id="client-ips-rows"></tbody>
+            </table>
+          </div>
+        </div>
+        <details class="diagnostics native-capacity" id="native-tcp-capacity" hidden>
+          <summary>TCP capacity</summary>
+          <dl class="metrics"><div><dt>Active client TCP connections · All native ports</dt><dd id="native-tcp-total"></dd></div></dl>
+          <p class="source-caption" id="native-tcp-reporting" hidden></p>
+        </details>
       </section>
       <section id="services" aria-label="Service status">
         <div class="service-grid" id="service-grid"></div>
@@ -44,9 +57,8 @@
             <p class="source-caption last-success"></p>
             <p class="service-message" hidden></p>
             <div class="summary">
-              <dl class="client-metric"><div><dt>Active client TCP connections</dt><dd></dd></div></dl>
               <details class="diagnostics">
-                <summary>Connection and process details</summary>
+                <summary>Capacity and process details</summary>
                 <dl class="metrics"></dl>
               </details>
             </div>
@@ -59,9 +71,9 @@
         </article>
       </section>
       <section class="card history" aria-labelledby="history-title">
-        <div class="card-title"><h2 id="history-title">Client connections by hour</h2></div>
-        <p class="source-caption">Last 24 hours in UTC. Missing counts 30-second intervals without a complete sample. A client can have multiple TCP connections.</p>
-        <p class="service-message" id="history-status">Waiting for connection history.</p>
+        <div class="card-title"><h2 id="history-title">TCP connections by hour</h2></div>
+        <p class="source-caption">Last 24 hours in UTC. Missing counts 30-second intervals without a complete sample.</p>
+        <p class="service-message" id="history-status">Waiting for TCP connection history.</p>
         <div class="history-scroll" id="history-table" hidden>
           <table>
             <colgroup><col></colgroup><colgroup span="4"></colgroup><colgroup span="4" data-web-history></colgroup>

@@ -94,8 +94,8 @@ function renderService(card, source) {
     : missing[source?.reason] || "Waiting for the first sample.";
   if (!ok) return;
 
-  card.querySelector(".client-metric dd").textContent = format(count);
   const details = [
+    ["Active client TCP connections", format(count)],
     ["Active TCP connections", format(info.active)],
     ["Active inbound TCP connections", format(info.incoming)],
     ["Active outbound TCP connections", format(info.outgoing)],
@@ -145,18 +145,28 @@ function renderHistory(history, nativeOnly) {
   }));
 }
 
-function renderClientIps(report) {
-  select("#native-client-ips").hidden = !report;
-  if (!report) return;
-  select("#client-ips-table").hidden = !report.available;
-  select("#client-ips-status").textContent = report.available ? "Sampled " + timestamp(report.sampledAt)
-    : report.reason === "sampling" ? "Collecting a TCP socket sample…" : "TCP socket statistics are unavailable.";
-  if (!report.available) return;
-  select("#client-ips-rows").replaceChildren(...[report, ...report.ports].map(source => {
+function renderClientIps(report, total) {
+  const hasNative = total?.count > 0;
+  select("#native-client-ips").hidden = !report && !hasNative;
+  if (!report && !hasNative) return;
+  select("#native-tcp-capacity").hidden = !hasNative;
+  if (hasNative) {
+    select("#native-tcp-total").textContent = format(total.clientConnections);
+    const reporting = select("#native-tcp-reporting");
+    reporting.hidden = total.reporting >= total.count;
+    reporting.textContent = format(total.reporting) + " of " + format(total.count) + " native instances reporting.";
+  }
+  select("#client-ips-overview").hidden = !report?.available;
+  select("#client-ips-status").textContent = report?.available ? "IP sample · " + timestamp(report.sampledAt)
+    : report?.reason === "sampling" ? "Collecting client IPs…" : "Client IP sample unavailable.";
+  if (!report?.available) return;
+  select("#client-ips-two-way").textContent = format(report.twoWay);
+  select("#client-ips-all").textContent = format(report.unique);
+  select("#client-ips-rows").replaceChildren(...report.ports.map(source => {
     const row = document.createElement("tr");
     const label = document.createElement("th");
     label.scope = "row";
-    label.textContent = source.port ? ":" + source.port : "All native ports";
+    label.textContent = ":" + source.port;
     row.append(label);
     for (const value of [source.twoWay, source.unique]) {
       const numberCell = document.createElement("td");
@@ -198,17 +208,6 @@ function renderServices(data, nativeOnly) {
 
   const instances = data.nativeInstances || [];
   if (instances.length) {
-    if (instances.length > 1) {
-      const total = data.nativeSummary;
-      const card = serviceCard("total", "Native total", format(total.count) + " proxy instances");
-      const warning = total.reporting < total.count ? total.reporting + " of " + total.count + " reporting" : "";
-      lastSeen(card, data.sources.native);
-      markStatus(card, {available: Boolean(total.reporting)}, warning);
-      card.querySelector(".summary").hidden = false;
-      card.querySelector(".diagnostics").hidden = true;
-      card.querySelector(".client-metric dd").textContent = format(total.clientConnections);
-      cards.push(["total", card]);
-    }
     for (const instance of instances) {
       const ports = instance.clientPorts;
       const key = "native-" + (instance.pid || instance.statsPort);
@@ -272,7 +271,7 @@ async function refresh() {
     if (!response.ok) throw Error("The statistics request failed.");
     const data = await response.json();
     const nativeOnly = data.nativeOnly === true;
-    renderClientIps(data.nativeClientIps);
+    renderClientIps(data.nativeClientIps, data.nativeSummary);
     renderServices(data, nativeOnly);
     select("#relay").hidden = nativeOnly;
     if (!nativeOnly) renderRelay(data.sources.relay);
