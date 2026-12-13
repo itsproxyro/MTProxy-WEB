@@ -73,7 +73,7 @@ sudo /opt/mtproxy-web/bin/webproxyctl check --public
 sudo journalctl -u mtproxy-web-backend -u mtproxy-web-relay -n 50 --no-pager
 ```
 
-Each enabled profile prints both `tg://webproxy` and `https://t.me/webproxy`. Plain is the default. On an existing plain deployment, run `upgrade --enable-dd` once to add dd. Both links use the same backend and 16-byte `-S` key. The relay derives the dd bridge capability from all 17 bytes, including the initial `dd` byte. A 16-byte key beginning with `dd` or `ee` remains a plain key. Profiles accept hex and canonical Base64URL with correct padding or no padding. WEB rejects Fake-TLS secrets. See the [dedicated native ee listener](../README.md#dedicated-native-ee-listener).
+Each enabled profile prints both `tg://webproxy` and `https://t.me/webproxy`. Plain is the default. On an existing plain deployment, run `upgrade --enable-dd` once to add dd. Both links use the same backend and 16-byte `-S` key. The relay derives the dd bridge capability from all 17 bytes, including the initial `dd` byte. A 16-byte key beginning with `dd` or `ee` remains a plain key. Profiles accept hex and canonical Base64URL with correct padding or no padding. For Fake TLS, use a [native transport modes](../README.md#native-transport-modes).
 
 The relay serves `/healthz` and `/readyz` on its loopback admin port. Readiness checks the backend listener and upstream RPC readiness for configured profiles. Manually managed profiles need `backend_stats` set to the backend's loopback stats address and `--http-stats -p PORT` on that backend. The controller also checks fresh backend counters. The public check adds trusted HTTPS. To verify end-to-end traffic, open each link in a WEB-capable Telegram client and send and receive a file.
 
@@ -108,7 +108,7 @@ sudo ./webproxy/build/webproxyctl stats enable-http --native-port auto
 
 Both service units run the C `mtproxy-stats` executable with `--config` and `--assets`, a systemd credential named `dashboard.key`, and a persistent state directory. The HTTPS service also reads `--backend-env`.
 
-- Native and WEB Backend show open client TCP connections first. A client can hold several connections. Upstream sockets, WEB Relay sessions and streams are independent counters.
+- The first dashboard section shows unique native client IPs with two-way traffic. Capacity details list open client TCP connections for native and WEB backends. Upstream sockets, WEB Relay sessions and streams have their own counters.
 - Native client IPs are sampled from established Linux TCP sockets on the discovered `-H` ports. The two-way column requires received and acknowledged outgoing TCP payload on the same open socket. The total counts each IP once across ports and workers, including IPv4-mapped IPv6 addresses. Shared public IPs may represent several clients. The dashboard publishes counts and the sample timestamp.
 - The current UTC hour and 23 prior hours show sample mean, sampled peak, sample count and missing 30-second intervals. Missing slots include downtime and time before collection began. Earlier hourly records use their stored counts. Each new slot is recorded at most once per source, including across restarts.
 - A complete zero is a sample. Worker counts must match the configured total. Incomplete reports are unavailable. A partial native total is excluded from history.
@@ -149,4 +149,4 @@ sudo caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
 sudo systemctl disable --now mtproxy-web-stats.service mtproxy-web-refresh.timer mtproxy-web-relay.service mtproxy-web-backend.service
 ```
 
-See [runnable local checks](../README.md#reproducible-local-checks), [relay details](relay/README.md) and the [pinned WEB protocol](https://github.com/telegramdesktop/tproxy-server/blob/c8adb8b7c6b7fc46c12ae3acb68be9070c26a8e8/PROTOCOL.md).
+See [relay details](relay/README.md) and the [pinned WEB protocol](https://github.com/telegramdesktop/tproxy-server/blob/c8adb8b7c6b7fc46c12ae3acb68be9070c26a8e8/PROTOCOL.md).
