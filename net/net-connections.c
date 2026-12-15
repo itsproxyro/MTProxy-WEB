@@ -105,7 +105,7 @@ long long netw_queries, netw_update_queries, total_failed_connections, total_con
 int allocated_targets, active_targets, inactive_targets, free_targets;
 int allocated_connections, allocated_socket_connections;
 long long accept_calls_failed, accept_nonblock_set_failed, accept_connection_limit_failed,
-          accept_rate_limit_failed, accept_init_accepted_failed;
+          accept_rate_limit_failed, accept_init_accepted_failed, accept_emfile, accept_enfile;
 long long connections_failed_no_buffers;
 
 long long tcp_readv_calls, tcp_writev_calls, tcp_readv_intr, tcp_writev_intr;
@@ -169,6 +169,8 @@ void connections_prepare_stat (stats_buffer_t *sb, const struct connections_stat
   PRINT_LL (free_later_total);
 
   PRINT_LL (accept_calls_failed);
+  PRINT_LL (accept_emfile);
+  PRINT_LL (accept_enfile);
   PRINT_LL (accept_nonblock_set_failed);
   PRINT_LL (accept_connection_limit_failed);
   PRINT_LL (accept_rate_limit_failed);
@@ -215,6 +217,8 @@ void fetch_connections_stat (struct connections_stat *st) {
   COLLECT_I (free_later_size);
   COLLECT_LL (free_later_total);
   COLLECT_LL (accept_calls_failed);
+  COLLECT_LL (accept_emfile);
+  COLLECT_LL (accept_enfile);
   COLLECT_LL (accept_nonblock_set_failed);
   COLLECT_LL (accept_rate_limit_failed);
   COLLECT_LL (accept_init_accepted_failed);
@@ -1306,12 +1310,15 @@ socket_connection_job_t alloc_new_socket_connection (connection_job_t C) /* {{{ 
   accepts new connections
   executes alloc_new_connection ()
 */
-// A worker with no usable descriptor must leave pending accepts for its peers.
-// This retry runs only while its own listener is paused under descriptor pressure.
 #define ACCEPT_CAPACITY_RETRY_INTERVAL 0.1
+
+// Listening jobs share the epoll thread and the process descriptor table.
+// Leave all pending accepts in the shared backlog while that table is full.
+static int listener_fd_table_full;
 
 static void pause_listener_at_fd_limit (listening_connection_job_t listener) {
   struct listening_connection_info *info = LISTEN_CONN_INFO (listener);
+  listener_fd_table_full = 1;
   info->capacity_paused = 1;
   epoll_remove (info->fd);
   job_timer_insert (listener, precise_now + ACCEPT_CAPACITY_RETRY_INTERVAL);
@@ -1329,6 +1336,10 @@ int net_accept_new_connections (listening_connection_job_t LCJ) /* {{{ */ {
   unsigned peer_addrlen;
   int cfd, acc = 0;
 
+  if (listener_fd_table_full && (Events[LC->fd].state & EVT_IN_EPOLL)) {
+    pause_listener_at_fd_limit (LCJ);
+    return 0;
+  }
   while (Events[LC->fd].state & EVT_IN_EPOLL) {
     if (listener_special_limit_reached (LC)) {
       epoll_remove (LC->fd);
@@ -1338,21 +1349,24 @@ int net_accept_new_connections (listening_connection_job_t LCJ) /* {{{ */ {
     memset (&peer, 0, sizeof (peer));
     cfd = accept4 (LC->fd, (struct sockaddr *) &peer, &peer_addrlen, SOCK_NONBLOCK | SOCK_CLOEXEC);
 
-    vkprintf (2, "%s: cfd = %d\n", __func__, cfd);
     if (cfd < 0) {
-      if (errno == EINTR || errno == ECONNABORTED) {
+      int error = errno;
+      if (error == EINTR || error == ECONNABORTED) {
         continue;
       }
-      if (errno != EAGAIN) {
+      if (error != EAGAIN) {
         MODULE_STAT->accept_calls_failed ++;
       }
-      if (errno == EMFILE || errno == ENFILE) {
+      if (error == EMFILE || error == ENFILE) {
+        MODULE_STAT->accept_emfile += error == EMFILE;
+        MODULE_STAT->accept_enfile += error == ENFILE;
         pause_listener_at_fd_limit (LCJ);
       } else if (!acc) {
-        vkprintf ((errno == EAGAIN) * 2, "accept(%d) unexpectedly returns %d: %m\n", LC->fd, cfd);
+        vkprintf ((error == EAGAIN) * 2, "accept(%d) unexpectedly returns %d: %m\n", LC->fd, cfd);
       }
       break;
     }
+    vkprintf (2, "%s: cfd = %d\n", __func__, cfd);
     
     acc ++;
     MODULE_STAT->inbound_connections_accepted ++;
@@ -1429,6 +1443,7 @@ int do_listening_connection_job (job_t job, int op, struct job_thread *JT) /* {{
       job_timer_insert (LCJ, precise_now + ACCEPT_CAPACITY_RETRY_INTERVAL);
       return 0;
     }
+    listener_fd_table_full = 0;
     info->capacity_paused = 0;
   } else if (op != JS_AUX) {
     return JOB_ERROR;

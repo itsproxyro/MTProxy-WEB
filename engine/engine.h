@@ -69,6 +69,7 @@ struct rpc_custom_op {
 typedef struct {
   void (*cron) (void);
   void (*precise_cron) (void);
+  void (*on_event_loop_progress) (double monotonic_now);
   void (*on_exit) (void);
   int (*on_waiting_exit) (void); //returns 0 -> stop wait and exit, X > 0 wait X microsenconds */
   void (*on_safe_quit) (void);

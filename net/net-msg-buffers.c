@@ -46,7 +46,7 @@ MODULE_STAT_TYPE {
   long long total_used_buffers_size;
   int total_used_buffers;
   long long allocated_buffer_bytes;
-  long long buffer_chunk_alloc_ops;
+  long long buffer_chunk_alloc_ops, buffer_alloc_failures, buffer_cross_class_reuses;
 };
 
 MODULE_INIT
@@ -56,6 +56,8 @@ MODULE_STAT_FUNCTION
   SB_SUM_ONE_I (total_used_buffers);
   SB_SUM_ONE_LL (allocated_buffer_bytes);
   SB_SUM_ONE_LL (buffer_chunk_alloc_ops);
+  SB_SUM_ONE_LL (buffer_alloc_failures);
+  SB_SUM_ONE_LL (buffer_cross_class_reuses);
   sb_printf (sb,
     "allocated_buffer_chunks\t%d\n"
     "max_allocated_buffer_chunks\t%d\n"
@@ -72,6 +74,8 @@ void fetch_buffers_stat (struct buffers_stat *bs) {
   bs->total_used_buffers_size = SB_SUM_LL (total_used_buffers_size);
   bs->allocated_buffer_bytes = SB_SUM_LL (allocated_buffer_bytes);
   bs->buffer_chunk_alloc_ops = SB_SUM_LL (buffer_chunk_alloc_ops);
+  bs->buffer_alloc_failures = SB_SUM_LL (buffer_alloc_failures);
+  bs->buffer_cross_class_reuses = SB_SUM_LL (buffer_cross_class_reuses);
   bs->total_used_buffers = SB_SUM_I (total_used_buffers);
   bs->allocated_buffer_chunks = allocated_buffer_chunks;
   bs->max_allocated_buffer_chunks = max_allocated_buffer_chunks;
@@ -296,64 +300,53 @@ static inline int get_buffer_no (struct msg_buffers_chunk *C, struct msg_buffer 
   return x;
 }
 
-struct msg_buffer *alloc_msg_buffer_internal (struct msg_buffer *neighbor, struct msg_buffers_chunk *CH, struct msg_buffers_chunk *C_hint, int si) {
+static struct msg_buffer *alloc_msg_buffer_internal (struct msg_buffer *neighbor, struct msg_buffers_chunk *CH,
+                                                     struct msg_buffers_chunk *C_hint, int si, int reuse_only) {
   unsigned magic = CH->magic;
   assert (magic == MSG_CHUNK_HEAD_MAGIC || magic == MSG_CHUNK_HEAD_LOCKED_MAGIC);
-  struct msg_buffers_chunk *C;
-  if (!C_hint) {
-    C = alloc_new_msg_buffers_chunk (CH);
-    if (!C) {
-      return 0;
-    }
-  } else {
-    int found = 0;
-    if (C_hint && C_hint->free_cnt[1] && try_lock_chunk (C_hint)) {
-      assert (C_hint->ch_head == CH);
-      C = C_hint;
-      if (C_hint->free_cnt[1]) {
-        found = 1;
-      } else {
-        unlock_chunk (C_hint);
-      }
-    }
+  struct msg_buffers_chunk *C = C_hint;
+  int found = 0;
+  if (C_hint && C_hint->free_cnt[1] && try_lock_chunk (C_hint)) {
+    assert (C_hint->ch_head == CH);
+    found = C_hint->free_cnt[1] != 0;
     if (!found) {
-      lock_chunk_head (CH);
-      struct msg_buffers_chunk *CF = C_hint ? C_hint : CH->ch_next;
-      C = CF;
-      do {
-        if (C == CH) {
-          C = C->ch_next;
-          continue;
-        }
-        if (!C->free_cnt[1]) {
-          C = C->ch_next;
-          continue;
-        }
-        if (!try_lock_chunk (C)) {
-          C = C->ch_next;
-          continue;
-        }
-        if (!C->free_cnt[1]) {
-          unlock_chunk (C);
-          C = C->ch_next;
-          continue;
-        }
-        found = 1;
-        break;
-      } while (C != CF);
-      unlock_chunk_head (CH);
-      if (!found) {
-        C = alloc_new_msg_buffers_chunk (CH);
-        if (!C) {
-          return 0;
-        }
-      }
-      if (C_hint) {
-        __sync_fetch_and_add (&C_hint->refcnt, -1);
-      }
+      unlock_chunk (C_hint);
     }
   }
-    
+  if (!found) {
+    if (reuse_only) {
+      if (!__sync_bool_compare_and_swap (&CH->magic, MSG_CHUNK_HEAD_MAGIC, MSG_CHUNK_HEAD_LOCKED_MAGIC)) {
+        return NULL;
+      }
+    } else {
+      lock_chunk_head (CH);
+    }
+    struct msg_buffers_chunk *first = C_hint ? C_hint : CH->ch_next;
+    C = first;
+    int remaining = 16; // Bound the cross-class search when allocation has already failed.
+    do {
+      if (C != CH && C->free_cnt[1] && try_lock_chunk (C)) {
+        if (C->free_cnt[1]) {
+          found = 1;
+          break;
+        }
+        unlock_chunk (C);
+      }
+      C = C->ch_next;
+    } while (C != first && (!reuse_only || --remaining));
+    unlock_chunk_head (CH);
+    if (found) {
+      __sync_fetch_and_add (&C->refcnt, 1);
+    } else {
+      if (reuse_only || !(C = alloc_new_msg_buffers_chunk (CH))) {
+        return NULL;
+      }
+    }
+    if (C_hint) {
+      __sync_fetch_and_add (&C_hint->refcnt, -1);
+    }
+  }
+
   assert (C != CH);
   assert (C->free_cnt[1]);
   assert (C->magic == MSG_CHUNK_USED_LOCKED_MAGIC);
@@ -453,7 +446,21 @@ struct msg_buffer *alloc_msg_buffer (struct msg_buffer *neighbor, int size_hint)
       si--;
     }
   }
-  return alloc_msg_buffer_internal (neighbor, &ChunkHeaders[si], ChunkSave[si], si);
+  struct msg_buffer *buffer = alloc_msg_buffer_internal (neighbor, &ChunkHeaders[si], ChunkSave[si], si, 0);
+  if (buffer) {
+    return buffer;
+  }
+  // Reuse capacity stranded in a larger size class before failing an allocation.
+  // The fallback never allocates a chunk and cannot exceed the pool budget.
+  while (++si < buffer_size_values) {
+    buffer = alloc_msg_buffer_internal (neighbor, &ChunkHeaders[si], ChunkSave[si], si, 1);
+    if (buffer) {
+      MODULE_STAT->buffer_cross_class_reuses++;
+      return buffer;
+    }
+  }
+  MODULE_STAT->buffer_alloc_failures++;
+  return NULL;
 }
 
 int free_std_msg_buffer (struct msg_buffers_chunk *C, struct msg_buffer *X) {

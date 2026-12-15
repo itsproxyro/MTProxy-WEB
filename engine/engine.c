@@ -461,6 +461,9 @@ void default_engine_server_start (void) /* {{{ */ {
   vkprintf (0, "main loop\n");
   for (i = 0; ; i++) {
     epoll_work (E->epoll_wait_timeout);
+    if (F->on_event_loop_progress) {
+      F->on_event_loop_progress (last_epoll_wait_at);
+    }
     if (interrupt_signal_raised ()) {
       if (F->on_waiting_exit) {
         while (1) {

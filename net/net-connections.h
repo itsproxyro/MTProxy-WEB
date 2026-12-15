@@ -330,7 +330,7 @@ struct connections_stat {
   long long tcp_writev_bytes;
   int free_later_size;
   long long free_later_total;
-  long long accept_calls_failed;
+  long long accept_calls_failed, accept_emfile, accept_enfile;
   long long accept_nonblock_set_failed;
   long long accept_rate_limit_failed;
   long long accept_init_accepted_failed;

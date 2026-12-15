@@ -145,6 +145,7 @@ sudo systemctl status mtproxy-native.service --no-pager
 | `-6` | Enable a dual-stack native listener. |
 | `-P TAG` | Use the 32-hex-digit tag issued by [@MTProxyBot](https://t.me/MTProxyBot). |
 | `-M 4` | Run four workers with a supervisor. `-M 0` runs a single process. |
+| `--worker-stall-policy report` | Report loss of worker progress. Opt in to `restart` for automatic recovery. |
 | `-C 0` | Disable the per-worker client quota. `-c` and the OS descriptor limit still apply. |
 
 For the full list, run `./objs/bin/mtproto-proxy --help` from the checkout root.
@@ -154,7 +155,9 @@ For the full list, run `./objs/bin/mtproto-proxy --help` from the checkout root.
 - `-C` caps accepted client TCP connections across the `-H` listeners of each worker. Leave room below the effective `-c` ceiling for upstream connections, statistics and internal descriptors. The compiled per-process ceiling is 65,536 descriptors, subject to `RLIMIT_NOFILE`.
 - `--msg-buffers-size` sets the message-buffer pool budget per process. Worker counts multiply that budget. Kernel socket buffers and other allocations are tracked separately.
 - With `-M`, the supervisor starts a replacement if a worker exits. The failed worker's connections close and other workers continue serving. Repeated failures extend the retry delay from one second to at most 32 seconds.
-- When a worker fills its descriptor table, its listener pauses accepting until there is room again. Workers with available descriptors continue to accept from the shared backlog.
+- The supervisor checks main-loop and engine progress every five seconds. A loop must be at least 15 seconds behind on two checks before the worker is marked stalled. The default policy reports the stall and allows the worker to recover. With `--worker-stall-policy restart`, both loops must remain stalled through another check. Each slot gets at most one automatic stall restart for the lifetime of the supervisor. This closes that worker's open connections.
+- When a worker fills its descriptor table, its listeners pause accepting until there is room again. Workers with available descriptors continue to accept from the shared backlog.
+- `/stats` shows the descriptor ceilings, `EMFILE` and `ENFILE` accept failures, buffer allocation failures, and the cumulative and maximum durations of pressure-driven LRU passes. Worker totals represent the workers sampled from the current generation.
 - `/stats` reports the supervisor PID, worker PIDs, sampling status and client counts for the sampled workers. `workers_stats_partial` is `1` when a worker is restarting or its sample is stale. `active_client_connections` counts accepted `-H` sockets. The inbound count and upstream counts are reported separately.
 
 </details>
@@ -177,6 +180,8 @@ For an update, download both files to a staging directory and point the check at
 On a native-only checkout, build the dashboard with `make -C webproxy/relay stats` and deploy it with `sudo bash webproxy/stats.sh`. The script updates the dashboard binary, page and service when their source files change. It keeps the private URL, configuration and SQLite history. The dashboard uses port `8080` by default.
 
 The headline shows unique native client IPs with two-way TCP traffic. A shared public IP may represent several clients. TCP connections are shown under capacity details and in hourly history. Automatic discovery can read statistics on IPv4 and IPv6 loopback. During worker recovery, the dashboard shows the connection totals from the sampled workers and flags the sample as incomplete. Hourly history records complete samples.
+
+The dashboard collects discovery, client IPs, and Linux process resources on background threads at most once every 30 seconds per collector. The resource snapshot reports per-process RSS, PSS, and descriptor utilization, the sum of worker RSS, and the PSS of the supervisor, statistics process, and workers together. The worker RSS sum can count shared pages more than once. The JSON also exposes system file-handle limits and memory pressure where Linux makes them available. Missing or inaccessible metrics are shown as unavailable. Process-group PSS covers the proxy processes and excludes kernel socket buffers.
 
 For HTTPS and WEB statistics, see the [WEB dashboard guide](webproxy/README.md#dashboard).
 

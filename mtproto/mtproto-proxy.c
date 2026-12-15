@@ -39,6 +39,7 @@
 #include <sys/wait.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <stddef.h>
 #include <netdb.h>
 #include <ctype.h>
@@ -374,11 +375,21 @@ void remove_ext_connection (struct ext_connection *Ex, int send_notifications) {
  */
 
 #define MAX_WORKERS	256
+#define WORKER_HEALTH_INTERVAL 5
+#define WORKER_STALL_SECONDS 15
+enum { WORKER_EPOLL_STALLED = 1, WORKER_ENGINE_STALLED = 2 };
+
+struct reclaim_stats {
+  uint64_t passes, examined, elapsed_us, max_us;
+};
+
+static struct reclaim_stats reclaim_stats;
 
 struct worker_stats {
   double updated_at;
 
   struct buffers_stat bufs;
+  struct reclaim_stats reclaim;
   struct connections_stat conn;
   int allocated_aes_crypto, allocated_aes_crypto_temp;
   long long tot_dh_rounds[3];
@@ -421,7 +432,38 @@ struct worker_stats_slot {
 
 static struct worker_stats_slot *worker_stats_slots;
 int worker_id, workers, slave_mode;
-static int *worker_pids;
+static struct worker_health {
+  uint64_t epoll_ms, engine_ms, epoll_gap_max_us;
+  int pid, stalled;
+} *worker_health;
+static int restart_stalled_workers;
+
+static void record_event_loop_progress (double monotonic_now) {
+  static double next_heartbeat, previous_progress;
+  static uint64_t max_gap;
+  if (!slave_mode) {
+    return;
+  }
+  if (previous_progress && monotonic_now > previous_progress) {
+    uint64_t gap = (uint64_t) ((monotonic_now - previous_progress) * 1000000);
+    if (gap > max_gap) max_gap = gap;
+  }
+  previous_progress = monotonic_now;
+  if (monotonic_now >= next_heartbeat) {
+    next_heartbeat = monotonic_now + 1;
+    __atomic_store_n (&worker_health[worker_id].epoll_gap_max_us, max_gap, __ATOMIC_RELAXED);
+    __atomic_store_n (&worker_health[worker_id].epoll_ms, (uint64_t) (monotonic_now * 1000), __ATOMIC_RELAXED);
+  }
+}
+
+static void fetch_reclaim_stats (struct reclaim_stats *stats) {
+#define LOAD(field) stats->field = __atomic_load_n (&reclaim_stats.field, __ATOMIC_RELAXED)
+  LOAD (passes);
+  LOAD (examined);
+  LOAD (elapsed_us);
+  LOAD (max_us);
+#undef LOAD
+}
 
 long long get_queries;
 int pending_http_queries;
@@ -443,6 +485,7 @@ static void fetch_local_worker_stats (struct worker_stats *S) {
   fetch_connections_stat (&S->conn);
   fetch_aes_crypto_stat (&S->allocated_aes_crypto, &S->allocated_aes_crypto_temp);
   fetch_buffers_stat (&S->bufs);
+  fetch_reclaim_stats (&S->reclaim);
 
   UPD (ev_heap_size); 
 
@@ -461,7 +504,7 @@ static void fetch_local_worker_stats (struct worker_stats *S) {
   UPD (tot_forwarded_simple_acks);
   UPD (dropped_simple_acks);
   UPD (mtproto_proxy_errors);
-  UPD (connections_failed_lru);
+  S->connections_failed_lru = __atomic_load_n (&connections_failed_lru, __ATOMIC_RELAXED);
   S->connections_failed_flood = __atomic_load_n (&connections_failed_flood, __ATOMIC_RELAXED);
   UPD (ext_connections); 
   UPD (ext_connections_created); 
@@ -520,6 +563,8 @@ static inline void add_stats (struct worker_stats *sum, const struct worker_stat
   UPD (conn.accept_calls_failed);
   UPD (conn.accept_nonblock_set_failed);
   UPD (conn.accept_connection_limit_failed);
+  UPD (conn.accept_emfile);
+  UPD (conn.accept_enfile);
   UPD (conn.accept_rate_limit_failed);
   UPD (conn.accept_init_accepted_failed);
   UPD (conn.connections_failed_no_buffers);
@@ -535,6 +580,14 @@ static inline void add_stats (struct worker_stats *sum, const struct worker_stat
   UPD (bufs.max_allocated_buffer_bytes);
   UPD (bufs.max_buffer_chunks);
   UPD (bufs.buffer_chunk_alloc_ops);
+  UPD (bufs.buffer_alloc_failures);
+  UPD (bufs.buffer_cross_class_reuses);
+  UPD (reclaim.passes);
+  UPD (reclaim.examined);
+  UPD (reclaim.elapsed_us);
+  if (W->reclaim.max_us > sum->reclaim.max_us) {
+    sum->reclaim.max_us = W->reclaim.max_us;
+  }
 
   UPD (ev_heap_size); 
 
@@ -572,6 +625,7 @@ void update_local_stats (void) {
   union worker_snapshot snapshot = {0};
   fetch_local_worker_stats (&snapshot.stats);
   publish_worker_stats (&worker_stats_slots[worker_id * 2 + (copy++ & 1)], &snapshot);
+  __atomic_store_n (&worker_health[worker_id].engine_ms, (uint64_t) (snapshot.stats.updated_at * 1000), __ATOMIC_RELAXED);
 }
 
 static int read_worker_stats (int worker, int pid, double sample_time, struct worker_stats *snapshot) {
@@ -595,7 +649,7 @@ static int read_worker_stats (int worker, int pid, double sample_time, struct wo
       found = 1;
     }
   }
-  return found && pid == __atomic_load_n (&worker_pids[worker], __ATOMIC_ACQUIRE);
+  return found && pid == __atomic_load_n (&worker_health[worker].pid, __ATOMIC_ACQUIRE);
 }
 
 struct worker_sample {
@@ -607,7 +661,7 @@ static int compute_stats_sum (struct worker_stats *sum, struct worker_sample *sa
   double sample_time = workers ? get_utime (CLOCK_MONOTONIC) : 0;
   memset (sum, 0, sizeof (*sum));
   for (int i = 0; i < workers; i++) {
-    int pid = __atomic_load_n (&worker_pids[i], __ATOMIC_ACQUIRE);
+    int pid = __atomic_load_n (&worker_health[i].pid, __ATOMIC_ACQUIRE);
     struct worker_sample sample = {.pid = pid};
     struct worker_stats snapshot = {0};
     if (pid && read_worker_stats (i, pid, sample_time, &snapshot)) {
@@ -651,19 +705,47 @@ void mtfront_prepare_stats (stats_buffer_t *sb) {
 
   sb_prepare (sb, conn);
   sb_memory (sb, AM_GET_MEMORY_USAGE_SELF);
+  if (!workers) {
+    fetch_reclaim_stats (&sum.reclaim);
+  }
+  struct rlimit nofile;
+  if (!getrlimit (RLIMIT_NOFILE, &nofile)) {
+    sb_printf (sb, "nofile_soft\t%llu\nnofile_hard\t%llu\n",
+               (unsigned long long) nofile.rlim_cur, (unsigned long long) nofile.rlim_max);
+  }
+  sb_printf (sb, "fd_table_ceiling\t%d\nfd_effective_ceiling\t%d\n"
+                 "total_accept_emfile\t%lld\ntotal_accept_enfile\t%lld\n"
+                 "total_buffer_alloc_failures\t%lld\ntotal_buffer_cross_class_reuses\t%lld\n"
+                 "buffer_reclaim_passes\t%llu\nbuffer_reclaim_examined\t%llu\n"
+                 "buffer_reclaim_elapsed_us\t%llu\nbuffer_reclaim_max_us\t%llu\n",
+             MAX_CONNECTIONS, engine_state->maxconn, conn->accept_emfile, conn->accept_enfile,
+             workers ? sum.bufs.buffer_alloc_failures : bufs.buffer_alloc_failures,
+             workers ? sum.bufs.buffer_cross_class_reuses : bufs.buffer_cross_class_reuses,
+             (unsigned long long) sum.reclaim.passes, (unsigned long long) sum.reclaim.examined,
+             (unsigned long long) sum.reclaim.elapsed_us, (unsigned long long) sum.reclaim.max_us);
   if (workers) {
-    int running = 0;
+    int running = 0, stalled_count = 0;
     for (int i = 0; i < workers; i++) {
       const struct worker_sample *sample = &samples[i];
       running += sample->pid != 0;
+      if (sample->pid) {
+        int stalled = __atomic_load_n (&worker_health[i].stalled, __ATOMIC_RELAXED);
+        stalled_count += stalled != 0;
+        sb_printf (sb, "worker_%d_stalled\t%d\nworker_%d_epoll_stalled\t%d\nworker_%d_engine_stalled\t%d\n",
+                   i, stalled != 0, i, !!(stalled & WORKER_EPOLL_STALLED), i, !!(stalled & WORKER_ENGINE_STALLED));
+        uint64_t gap = __atomic_load_n (&worker_health[i].epoll_gap_max_us, __ATOMIC_RELAXED);
+        if (gap) {
+          sb_printf (sb, "worker_%d_epoll_gap_max_us\t%llu\n", i, (unsigned long long) gap);
+        }
+      }
       sb_printf (sb, "worker_%d_pid\t%d\nworker_%d_sampled\t%d\n", i, sample->pid, i, sample->sampled);
       if (sample->sampled) {
         sb_printf (sb, "worker_%d_active_client_connections\t%d\nworker_%d_ready_outbound_connections\t%d\n",
                    i, sample->clients, i, sample->ready);
       }
     }
-    sb_printf (sb, "workers_running\t%d\nworkers_sampled\t%d\nworkers_stats_partial\t%d\nsupervisor_pid\t%d\n",
-               running, sampled, sampled < workers, (int) getppid ());
+    sb_printf (sb, "workers_running\t%d\nworkers_sampled\t%d\nworkers_stalled\t%d\nworkers_stats_partial\t%d\nsupervisor_pid\t%d\n",
+               running, sampled, stalled_count, sampled < workers || stalled_count, (int) getppid ());
   }
 
 #define S(x)	((x)+(sum.x))
@@ -786,7 +868,7 @@ void mtfront_prepare_stats (stats_buffer_t *sb) {
 	     SW(bufs.allocated_buffer_chunks),
 	     SW(bufs.max_allocated_buffer_chunks),
 	     S(mtproto_proxy_errors),
-	     S(connections_failed_lru),
+	     workers ? sum.connections_failed_lru : __atomic_load_n (&connections_failed_lru, __ATOMIC_RELAXED),
 	     __atomic_load_n (&connections_failed_flood, __ATOMIC_RELAXED) + sum.connections_failed_flood,
 	     S(http_connections),
 	     S(pending_http_queries),
@@ -2033,9 +2115,13 @@ struct tl_act_extra *mtfront_parse_function (struct tl_in_state *tlio_in, long l
 /* ------------------------ FLOOD CONTROL -------------------------- */
 
 struct ext_connection ConnLRU = { .lru_prev = &ConnLRU, .lru_next = &ConnLRU };
+static struct ext_connection *reclaim_cursor = &ConnLRU;
 
 void lru_delete_ext_conn (struct ext_connection *Ext) {
   if (Ext->lru_next) {
+    if (reclaim_cursor == Ext) {
+      reclaim_cursor = Ext->lru_next;
+    }
     Ext->lru_next->lru_prev = Ext->lru_prev;
     Ext->lru_prev->lru_next = Ext->lru_next;
   }
@@ -2064,68 +2150,65 @@ void lru_insert_conn (connection_job_t c) {
   }
 }
 
-static double last_reclaim_buffers_time;
+static int buffer_allocation_failed;
+static double next_reclaim_check;
+static int previous_reclaim_failure;
 
-void check_all_conn_buffers (void) {
-  last_reclaim_buffers_time = precise_now;
-  struct buffers_stat bufs;
-  fetch_buffers_stat (&bufs);
-  long long max_buffer_memory = bufs.max_buffer_chunks * (long long) MSG_BUFFERS_CHUNK_SIZE;
-  long long to_free = bufs.total_used_buffers_size - max_buffer_memory * 3/4;
-  for (struct ext_connection *ext = ConnLRU.lru_next, *next;
-       to_free > 0 && ext != &ConnLRU; ext = next) {
-    next = ext->lru_next;
-    connection_job_t conn = connection_get_by_fd_generation (ext->in_fd, ext->in_gen);
-    if (!conn) {
-      lru_delete_ext_conn (ext);
-      continue;
-    }
-    struct connection_info *c = CONN_INFO (conn);
-    long long buffered = __atomic_load_n (&c->buffered_cpu_bytes, __ATOMIC_RELAXED) +
-                         __atomic_load_n (&c->queued_socket_out_bytes, __ATOMIC_RELAXED);
-    if (buffered > 0 && !(__atomic_load_n (&c->flags, __ATOMIC_RELAXED) & C_ERROR)) {
-      vkprintf (2, "reclaiming %lld buffer bytes from connection %d\n", buffered, ext->in_fd);
-      to_free -= buffered * 2;
-      fail_connection (conn, -500);
-      lru_delete_ext_conn (ext);
-      ++connections_failed_lru;
-    }
-    job_decref (JOB_REF_PASS (conn));
+static void check_all_conn_buffers (void) {
+  if (precise_now < next_reclaim_check) {
+    return;
   }
-}
+  // Wait for cleanup and require a new failure in each of two consecutive windows.
+  next_reclaim_check = precise_now + 0.1;
+  int failed = __atomic_exchange_n (&buffer_allocation_failed, 0, __ATOMIC_RELAXED);
+  int sustained = previous_reclaim_failure && failed;
+  previous_reclaim_failure = failed;
+  if (!sustained || !msg_buffer_reach_limit (0.75)) {
+    reclaim_cursor = &ConnLRU;
+    return;
+  }
 
-// check_all_conn_buffers() is normally run once per second from cron(), which leaves up to a second during which
-// every connection that receives data is closed by fail_connection_no_buffers(), while the connections holding
-// the buffers are untouched. So when the pool is found exhausted, run it from a JC_ENGINE job right away (cron()
-// itself runs in that class, so ConnLRU is accessed from the same class). A burst of failures schedules it once.
-static int reclaim_buffers_scheduled;
-
-// The closed connections free their buffers asynchronously, so an immediate rerun would see the same
-// usage and evict another whole batch. Run the on-demand reclaim at most once per this interval;
-// cron() and the recv-side shedding remain as backstops.
-#define MIN_RECLAIM_BUFFERS_INTERVAL 0.1
-
-static int reclaim_buffers_job_run (job_t job, int op, struct job_thread *JT) {
-  switch (op) {
-  case JS_RUN:
-    __sync_bool_compare_and_swap (&reclaim_buffers_scheduled, 1, 0);
-    if (precise_now - last_reclaim_buffers_time >= MIN_RECLAIM_BUFFERS_INTERVAL) {
-      check_all_conn_buffers ();
+  if (reclaim_cursor == &ConnLRU) {
+    reclaim_cursor = ConnLRU.lru_next;
+  }
+  double started = get_utime_monotonic ();
+  unsigned examined = 0, evicted = 0;
+  // Buffer release runs on other job classes. Recheck the actual usage on the
+  // next pass instead of estimating reclaimed bytes from queued payload.
+  while (reclaim_cursor != &ConnLRU && examined < 128 && evicted < 4) {
+    struct ext_connection *ext = reclaim_cursor;
+    reclaim_cursor = ext->lru_next;
+    examined++;
+    connection_job_t conn = connection_get_by_fd_generation (ext->in_fd, ext->in_gen);
+    if (conn) {
+      struct connection_info *c = CONN_INFO (conn);
+      long long buffered = __atomic_load_n (&c->buffered_cpu_bytes, __ATOMIC_RELAXED) +
+                           __atomic_load_n (&c->queued_socket_out_bytes, __ATOMIC_RELAXED);
+      if (buffered > 0 && !(__atomic_load_n (&c->flags, __ATOMIC_RELAXED) & C_ERROR)) {
+        fail_connection (conn, -500);
+        lru_delete_ext_conn (ext);
+        __atomic_add_fetch (&connections_failed_lru, 1, __ATOMIC_RELAXED);
+        evicted++;
+      }
+      job_decref (JOB_REF_PASS (conn));
+    } else {
+      lru_delete_ext_conn (ext);
     }
-    return JOB_COMPLETED;
-  case JS_FINISH:
-    assert (job->j_refcnt == 1);
-    return job_free (JOB_REF_PASS (job));
-  default:
-    assert (0);
+    if (!(examined % 16) && get_utime (CLOCK_MONOTONIC) - started >= 0.001) {
+      break;
+    }
+  }
+  uint64_t elapsed = (uint64_t) ((get_utime_monotonic () - started) * 1000000);
+  __atomic_add_fetch (&reclaim_stats.passes, 1, __ATOMIC_RELAXED);
+  __atomic_add_fetch (&reclaim_stats.examined, examined, __ATOMIC_RELAXED);
+  __atomic_add_fetch (&reclaim_stats.elapsed_us, elapsed, __ATOMIC_RELAXED);
+  if (elapsed > __atomic_load_n (&reclaim_stats.max_us, __ATOMIC_RELAXED)) {
+    __atomic_store_n (&reclaim_stats.max_us, elapsed, __ATOMIC_RELAXED);
   }
 }
 
 static void schedule_buffers_reclaim (void) {
-  if (__sync_bool_compare_and_swap (&reclaim_buffers_scheduled, 0, 1)) {
-    job_t job = create_async_job (reclaim_buffers_job_run, JSC_ALLOW (JC_ENGINE, JS_RUN) | JSIG_FAST (JS_FINISH), -1, 0, 0, JOB_REF_NULL);
-    schedule_job (JOB_REF_PASS (job));
-  }
+  __atomic_store_n (&buffer_allocation_failed, 1, __ATOMIC_RELAXED);
 }
 
 int check_conn_buffers (connection_job_t c) {
@@ -2164,7 +2247,6 @@ void check_special_connections_overflow (void) {
 
 void cron (void) {
   check_special_connections_overflow ();
-  check_all_conn_buffers ();
 }
 
 int sfd;
@@ -2212,6 +2294,7 @@ void mtfront_pre_loop (void) {
 }
 
 void precise_cron (void) {
+  check_all_conn_buffers ();
   update_local_stats ();
 }
 
@@ -2288,6 +2371,16 @@ int f_parse_option (int val) {
   case 2002:
     check_config_only = 1;
     break;
+  case 2004:
+    if (!strcmp (optarg, "report")) {
+      restart_stalled_workers = 0;
+    } else if (!strcmp (optarg, "restart")) {
+      restart_stalled_workers = 1;
+    } else {
+      kprintf ("--worker-stall-policy must be report or restart\n");
+      return -1;
+    }
+    break;
   case 2003:
     if (!strcmp (optarg, "standard")) {
       tcp_adaptive_transport = 0;
@@ -2357,6 +2450,7 @@ int f_parse_option (int val) {
 
 void mtfront_prepare_parse_options (void) {
   parse_option ("check-config", no_argument, 0, 2002, "validate the routes and AES secret without starting listeners");
+  parse_option ("worker-stall-policy", required_argument, 0, 2004, "report (default) or restart a stalled worker once per supervisor lifetime");
   parse_option ("transport-profile", required_argument, 0, 2003, "standard (default) or adaptive for native dd and ee client transports");
   parse_option ("http-stats", no_argument, 0, 2000, "allow http server to answer on stats queries");
   parse_option ("client-listen-ipv4", required_argument, 0, 2001, "bind only the -H client listeners to this IPv4 address");
@@ -2435,16 +2529,55 @@ void mtfront_pre_init (void) {
 struct supervised_child {
   pid_t pid;
   double started_at, retry_at;
-  unsigned int failures;
+  unsigned int failures, late_checks;
+  int stall_restart_used;
 };
 
 static void clear_worker_stats (int worker) {
-  __atomic_store_n (&worker_pids[worker], 0, __ATOMIC_RELEASE);
+  struct worker_health *health = &worker_health[worker];
+  __atomic_store_n (&health->pid, 0, __ATOMIC_RELEASE);
+  __atomic_store_n (&health->epoll_ms, 0, __ATOMIC_RELAXED);
+  __atomic_store_n (&health->engine_ms, 0, __ATOMIC_RELAXED);
+  __atomic_store_n (&health->epoll_gap_max_us, 0, __ATOMIC_RELAXED);
+  __atomic_store_n (&health->stalled, 0, __ATOMIC_RELAXED);
   const union worker_snapshot empty = {0};
   for (int copy = 0; copy < 2; copy++) {
     struct worker_stats_slot *slot = &worker_stats_slots[worker * 2 + copy];
     // The writer has been reaped. Make an interrupted sequence even before publishing an empty sample.
     publish_worker_stats (slot, &empty);
+  }
+}
+
+static void check_worker_health (int slot, struct supervised_child *child, double now) {
+  struct worker_health *health = &worker_health[slot];
+  uint64_t epoll_ms = __atomic_load_n (&health->epoll_ms, __ATOMIC_RELAXED);
+  uint64_t engine_ms = __atomic_load_n (&health->engine_ms, __ATOMIC_RELAXED);
+  int late = 0;
+  if (now - child->started_at >= WORKER_STALL_SECONDS) {
+    if (now - epoll_ms / 1000.0 >= WORKER_STALL_SECONDS) late |= WORKER_EPOLL_STALLED;
+    if (now - engine_ms / 1000.0 >= WORKER_STALL_SECONDS) late |= WORKER_ENGINE_STALLED;
+  }
+  if (!late) {
+    child->late_checks = 0;
+    if (__atomic_exchange_n (&health->stalled, 0, __ATOMIC_RELAXED)) {
+      kprintf ("Worker slot %d PID %d resumed progress\n", slot, child->pid);
+    }
+  } else {
+    if (child->late_checks < 2) child->late_checks++;
+    if (child->late_checks < 2) return;
+    int old = __atomic_exchange_n (&health->stalled, late, __ATOMIC_RELAXED);
+    if (!old) {
+      kprintf ("Worker slot %d PID %d is not making event-loop progress\n", slot, child->pid);
+    }
+    // Require both loops to be late on consecutive polls before taking action.
+    const int both = WORKER_EPOLL_STALLED | WORKER_ENGINE_STALLED;
+    if (late == both && old == both && restart_stalled_workers && !child->stall_restart_used) {
+      child->stall_restart_used = 1;
+      kprintf ("Restarting stalled worker slot %d PID %d by configured policy\n", slot, child->pid);
+      if (kill (child->pid, SIGKILL) < 0 && errno != ESRCH) {
+        kprintf ("Could not stop stalled worker slot %d PID %d: %m\n", slot, child->pid);
+      }
+    }
   }
 }
 
@@ -2535,13 +2668,13 @@ static void mtfront_supervise (void) {
   if (daemonize) {
     reopen_logs_ext (0);
   }
-  worker_stats_slots = mmap (NULL, 2 * workers * sizeof (*worker_stats_slots) + workers * sizeof (*worker_pids),
+  worker_stats_slots = mmap (NULL, 2 * workers * sizeof (*worker_stats_slots) + workers * sizeof (*worker_health),
                              PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
   if (worker_stats_slots == MAP_FAILED) {
     kprintf ("cannot allocate shared worker statistics: %m\n");
     exit (1);
   }
-  worker_pids = (int *) (worker_stats_slots + 2 * workers);
+  worker_health = (struct worker_health *) (worker_stats_slots + 2 * workers);
 
   // The supervisor stays single-threaded and retains the listening sockets. Its children
   // finish engine startup independently, so a replacement never inherits a running job system.
@@ -2562,6 +2695,7 @@ static void mtfront_supervise (void) {
   int result = EXIT_SUCCESS;
   vkprintf (0, "supervising %d workers\n", workers);
   int sig = 0;
+  double next_health_check = get_utime_monotonic () + WORKER_HEALTH_INTERVAL;
   while (1) {
     if (sig == SIGTERM || sig == SIGINT) {
       break;
@@ -2570,6 +2704,10 @@ static void mtfront_supervise (void) {
       reopen_logs_ext (0);
     }
     double monotonic_now = get_utime_monotonic ();
+    int check_health = monotonic_now >= next_health_check;
+    if (check_health) {
+      next_health_check = monotonic_now + WORKER_HEALTH_INTERVAL;
+    }
     for (int i = 0; i <= workers; i++) {
       struct supervised_child *child = &children[i];
       if (child->pid) {
@@ -2579,6 +2717,9 @@ static void mtfront_supervise (void) {
           reaped = waitpid (child->pid, &status, WNOHANG);
         } while (reaped < 0 && errno == EINTR);
         if (reaped == 0) {
+          if (check_health && i < workers) {
+            check_worker_health (i, child, monotonic_now);
+          }
           if (sig == SIGUSR1) {
             kill (child->pid, SIGUSR1);
           }
@@ -2591,6 +2732,7 @@ static void mtfront_supervise (void) {
                    i < workers ? "Worker" : "Statistics", i, child->pid, status);
         }
         child->pid = 0;
+        child->late_checks = 0;
         if (i < workers) {
           clear_worker_stats (i);
         }
@@ -2610,12 +2752,12 @@ static void mtfront_supervise (void) {
       } else {
         child->pid = pid;
         if (i < workers) {
-          __atomic_store_n (&worker_pids[i], pid, __ATOMIC_RELEASE);
+          __atomic_store_n (&worker_health[i].pid, pid, __ATOMIC_RELEASE);
         }
       }
     }
 
-    double next_retry = 0;
+    double next_retry = next_health_check;
     for (int i = 0; i <= workers; i++) {
       if (!children[i].pid && (!next_retry || children[i].retry_at < next_retry)) {
         next_retry = children[i].retry_at;
@@ -2664,6 +2806,7 @@ server_functions_t mtproto_front_functions = {
   .default_modules_disabled = 0,
   .cron = cron,
   .precise_cron = precise_cron,
+  .on_event_loop_progress = record_event_loop_progress,
   .pre_init = mtfront_pre_init,
   .pre_threads = mtfront_supervise,
   .pre_start = mtfront_pre_start,

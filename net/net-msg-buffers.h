@@ -91,7 +91,7 @@ struct msg_buffers_chunk {
 struct buffers_stat {
   long long total_used_buffers_size;
   long long allocated_buffer_bytes;
-  long long buffer_chunk_alloc_ops;
+  long long buffer_chunk_alloc_ops, buffer_alloc_failures, buffer_cross_class_reuses;
   int total_used_buffers;
   int allocated_buffer_chunks, max_allocated_buffer_chunks, max_buffer_chunks;
   long long max_allocated_buffer_bytes; 
