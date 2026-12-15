@@ -12,20 +12,96 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/random.h>
 #include <unistd.h>
 
 enum { TCP_STATE_ESTABLISHED = 1, DIAG_TIMEOUT_SECONDS = 15 };
 
 struct client_ip {
   unsigned char address[16];
-  size_t port_index;
-  bool two_way;
+  uint16_t port;
+  bool two_way, any_two_way;
 };
 
 struct client_ip_list {
   struct client_ip *rows;
-  size_t count, capacity;
+  uint32_t *slots;
+  size_t count, row_capacity, slot_capacity;
+  uint64_t seed;
+  bool by_port;
 };
+
+static uint64_t hash_address(const struct client_ip_list *list, const struct client_ip *key) {
+  uint64_t first, second;
+  memcpy(&first, key->address, sizeof(first));
+  memcpy(&second, key->address + sizeof(first), sizeof(second));
+  uint64_t value = first ^ (second * UINT64_C(0x9e3779b97f4a7c15)) ^ list->seed;
+  if (list->by_port) value ^= key->port * UINT64_C(0xd6e8feb86659fd93);
+  value = (value ^ (value >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+  value = (value ^ (value >> 27)) * UINT64_C(0x94d049bb133111eb);
+  return value ^ (value >> 31);
+}
+
+static size_t find_slot(const struct client_ip_list *list, const struct client_ip *key) {
+  size_t mask = list->slot_capacity - 1;
+  size_t slot = hash_address(list, key) & mask;
+  while (list->slots[slot]) {
+    const struct client_ip *row = &list->rows[list->slots[slot] - 1];
+    if ((!list->by_port || row->port == key->port) && !memcmp(row->address, key->address, sizeof(key->address))) break;
+    slot = (slot + 1) & mask;
+  }
+  return slot;
+}
+
+static bool grow_index(struct client_ip_list *list) {
+  if (list->slot_capacity > SIZE_MAX / 2 / sizeof(*list->slots)) return false;
+  size_t capacity = list->slot_capacity ? list->slot_capacity * 2 : 256;
+  uint32_t *slots = calloc(capacity, sizeof(*slots));
+  if (!slots) return false;
+  free(list->slots);
+  list->slots = slots;
+  list->slot_capacity = capacity;
+  for (size_t i = 0; i < list->count; i++) {
+    slots[find_slot(list, &list->rows[i])] = (uint32_t) (i + 1);
+  }
+  return true;
+}
+
+static struct client_ip *find_or_insert(struct client_ip_list *list, const struct client_ip *key) {
+  if (!list->slot_capacity && !grow_index(list)) return NULL;
+  size_t slot = find_slot(list, key);
+  if (list->slots[slot]) return &list->rows[list->slots[slot] - 1];
+  if (list->count >= UINT32_MAX) return NULL;
+  if (list->count >= list->slot_capacity - list->slot_capacity / 4) {
+    if (!grow_index(list)) return NULL;
+    slot = find_slot(list, key);
+  }
+  if (list->count == list->row_capacity) {
+    if (list->row_capacity > SIZE_MAX / 2 / sizeof(*list->rows)) return NULL;
+    size_t capacity = list->row_capacity ? list->row_capacity * 2 : 128;
+    struct client_ip *rows = realloc(list->rows, capacity * sizeof(*rows));
+    if (!rows) return NULL;
+    list->rows = rows;
+    list->row_capacity = capacity;
+  }
+  struct client_ip *row = &list->rows[list->count++];
+  *row = *key;
+  list->slots[slot] = (uint32_t) list->count;
+  return row;
+}
+
+static bool insert_row(struct client_ip_list *addresses, struct client_ip_list *additional_ports,
+                       const struct client_ip *key) {
+  struct client_ip *primary = find_or_insert(addresses, key);
+  if (!primary) return false;
+  primary->any_two_way |= key->two_way;
+  if (primary->port != key->port) {
+    primary = find_or_insert(additional_ports, key);
+    if (!primary) return false;
+  }
+  primary->two_way |= key->two_way;
+  return true;
+}
 
 static size_t port_index(const struct client_ip_sample *sample, uint16_t port) {
   size_t low = 0, high = sample->count;
@@ -37,12 +113,14 @@ static size_t port_index(const struct client_ip_sample *sample, uint16_t port) {
   return low < sample->count && sample->ports[low].port == port ? low : sample->count;
 }
 
-static bool add_socket(struct client_ip_list *list, const struct client_ip_sample *sample,
+static bool add_socket(struct client_ip_list *list, struct client_ip_list *additional_ports,
+                       const struct client_ip_sample *sample,
                        const struct nlmsghdr *message, unsigned family) {
   if (message->nlmsg_len < NLMSG_LENGTH(sizeof(struct inet_diag_msg))) return false;
   const struct inet_diag_msg *socket_info = NLMSG_DATA(message);
   if (socket_info->idiag_family != family || socket_info->idiag_state != TCP_STATE_ESTABLISHED) return false;
-  size_t index = port_index(sample, ntohs(socket_info->id.idiag_sport));
+  uint16_t port = ntohs(socket_info->id.idiag_sport);
+  size_t index = port_index(sample, port);
   if (index == sample->count) return true;
 
   int left = (int) message->nlmsg_len - NLMSG_LENGTH(sizeof(*socket_info));
@@ -62,30 +140,22 @@ static bool add_socket(struct client_ip_list *list, const struct client_ip_sampl
   }
   if (!have_tcp_info) return false;
 
-  if (list->count == list->capacity) {
-    if (list->capacity > SIZE_MAX / 2 / sizeof(*list->rows)) return false;
-    size_t capacity = list->capacity ? list->capacity * 2 : 1024;
-    struct client_ip *rows = realloc(list->rows, capacity * sizeof(*rows));
-    if (!rows) return false;
-    list->rows = rows;
-    list->capacity = capacity;
-  }
-  struct client_ip *row = &list->rows[list->count++];
-  *row = (struct client_ip) {.port_index = index, .two_way = two_way};
+  struct client_ip row = {.port = port, .two_way = two_way};
   if (family == AF_INET) {
-    row->address[10] = row->address[11] = 0xff;
-    memcpy(row->address + 12, socket_info->id.idiag_dst, 4);
+    row.address[10] = row.address[11] = 0xff;
+    memcpy(row.address + 12, socket_info->id.idiag_dst, 4);
   } else {
-    memcpy(row->address, socket_info->id.idiag_dst, sizeof(row->address));
+    memcpy(row.address, socket_info->id.idiag_dst, sizeof(row.address));
   }
-  return true;
+  return insert_row(list, additional_ports, &row);
 }
 
 static bool family_unavailable(unsigned family, int error) {
   return family == AF_INET6 && (error == -EAFNOSUPPORT || error == -ENOENT);
 }
 
-static bool read_dump(int fd, unsigned family, struct client_ip_sample *sample, struct client_ip_list *list) {
+static bool read_dump(int fd, unsigned family, struct client_ip_sample *sample,
+                      struct client_ip_list *list, struct client_ip_list *additional_ports) {
   const struct sockaddr_nl kernel = {.nl_family = AF_NETLINK};
   const struct {
     struct nlmsghdr header;
@@ -121,38 +191,23 @@ static bool read_dump(int fd, unsigned family, struct client_ip_sample *sample, 
         const struct nlmsgerr *error = NLMSG_DATA(msg);
         return msg->nlmsg_len >= NLMSG_LENGTH(sizeof(*error)) && family_unavailable(family, error->error);
       }
-      if (msg->nlmsg_type != SOCK_DIAG_BY_FAMILY || !add_socket(list, sample, msg, family)) return false;
+      if (msg->nlmsg_type != SOCK_DIAG_BY_FAMILY || !add_socket(list, additional_ports, sample, msg, family)) return false;
     }
     if (left) return false;
   }
   return false;
 }
 
-static int compare_rows(const void *left, const void *right) {
-  const struct client_ip *a = left, *b = right;
-  int by_address = memcmp(a->address, b->address, sizeof(a->address));
-  if (by_address) return by_address;
-  return (a->port_index > b->port_index) - (a->port_index < b->port_index);
-}
-
-static void count_rows(struct client_ip_sample *sample, struct client_ip_list *list) {
-  if (list->count > 1) qsort(list->rows, list->count, sizeof(*list->rows), compare_rows);
-  for (size_t i = 0; i < list->count;) {
-    const struct client_ip *first = &list->rows[i];
-    bool two_way = false;
-    do {
-      size_t port = list->rows[i].port_index;
-      bool port_two_way = false;
-      do {
-        port_two_way |= list->rows[i++].two_way;
-      } while (i < list->count && list->rows[i].port_index == port &&
-               !memcmp(first->address, list->rows[i].address, sizeof(first->address)));
-      sample->ports[port].clients.unique++;
-      sample->ports[port].clients.two_way += port_two_way;
-      two_way |= port_two_way;
-    } while (i < list->count && !memcmp(first->address, list->rows[i].address, sizeof(first->address)));
-    sample->total.unique++;
-    sample->total.two_way += two_way;
+static void count_rows(struct client_ip_sample *sample, const struct client_ip_list *list) {
+  for (size_t i = 0; i < list->count; i++) {
+    const struct client_ip *row = &list->rows[i];
+    size_t port = port_index(sample, row->port);
+    sample->ports[port].clients.unique++;
+    sample->ports[port].clients.two_way += row->two_way;
+    if (!list->by_port) {
+      sample->total.unique++;
+      sample->total.two_way += row->any_two_way;
+    }
   }
 }
 
@@ -161,12 +216,21 @@ void collect_client_ips(struct client_ip_sample *sample) {
   if (fd < 0) return;
   struct timeval timeout = {.tv_sec = 2};
   struct client_ip_list list = {0};
-  if (!setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) &&
-      read_dump(fd, AF_INET, sample, &list) && read_dump(fd, AF_INET6, sample, &list)) {
+  struct client_ip_list additional_ports = {.by_port = true};
+  bool seeded = getrandom(&list.seed, sizeof(list.seed), GRND_NONBLOCK) == sizeof(list.seed);
+  additional_ports.seed = list.seed;
+  if (seeded &&
+      !setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) &&
+      read_dump(fd, AF_INET, sample, &list, &additional_ports) &&
+      read_dump(fd, AF_INET6, sample, &list, &additional_ports)) {
     count_rows(sample, &list);
+    count_rows(sample, &additional_ports);
     sample->sampled_at = time(NULL);
     sample->available = true;
   }
   free(list.rows);
+  free(list.slots);
+  free(additional_ports.rows);
+  free(additional_ports.slots);
   close(fd);
 }

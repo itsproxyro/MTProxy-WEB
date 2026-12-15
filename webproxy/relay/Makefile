@@ -12,7 +12,7 @@ RELAY_OBJECTS = $(addprefix $(OBJECT_DIR)/,auth.o secret.o config.o http.o state
 all: $(OUT) stats ctl
 stats: $(STATS_OUT)
 
-$(STATS_OUT): $(OBJECT_DIR)/stats-server.o $(OBJECT_DIR)/stats-discovery.o $(OBJECT_DIR)/stats-client-ips.o $(OBJECT_DIR)/mongoose.o
+$(STATS_OUT): $(OBJECT_DIR)/stats-server.o $(OBJECT_DIR)/stats-discovery.o $(OBJECT_DIR)/stats-client-ips.o $(OBJECT_DIR)/stats-resources.o $(OBJECT_DIR)/mongoose.o
 	$(CC) $(LDFLAGS) -pthread -o $@ $^ -lcrypto $(SQLITE_LIBS)
 
 $(OBJECT_DIR)/stats-server.o: ../stats-server.c vendor/mongoose.h Makefile | $(OBJECT_DIR)
@@ -22,6 +22,9 @@ $(OBJECT_DIR)/stats-discovery.o: ../stats-discovery.c ../stats-discovery.h Makef
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(RELAY_CFLAGS) -MMD -MP -c $< -o $@
 
 $(OBJECT_DIR)/stats-client-ips.o: ../stats-client-ips.c ../stats-client-ips.h Makefile | $(OBJECT_DIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(RELAY_CFLAGS) -MMD -MP -c $< -o $@
+
+$(OBJECT_DIR)/stats-resources.o: ../stats-resources.c ../stats-resources.h Makefile | $(OBJECT_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(RELAY_CFLAGS) -MMD -MP -c $< -o $@
 
 $(OUT): $(RELAY_OBJECTS)
@@ -42,7 +45,7 @@ $(OBJECT_DIR)/%.o: %.c relay.h vendor/mongoose.h Makefile | $(OBJECT_DIR)
 $(OBJECT_DIR)/mongoose.o: vendor/mongoose.c vendor/mongoose.h Makefile | $(OBJECT_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -MMD -MP -c $< -o $@
 
--include $(RELAY_OBJECTS:.o=.d) $(OBJECT_DIR)/stats-server.d $(OBJECT_DIR)/stats-discovery.d $(OBJECT_DIR)/stats-client-ips.d
+-include $(RELAY_OBJECTS:.o=.d) $(OBJECT_DIR)/stats-server.d $(OBJECT_DIR)/stats-discovery.d $(OBJECT_DIR)/stats-client-ips.d $(OBJECT_DIR)/stats-resources.d
 
 CTL_OBJECTS = $(addprefix $(OBJECT_DIR)/ctl-,main.o files.o web.o dashboard.o)
 ctl: ../build/webproxyctl

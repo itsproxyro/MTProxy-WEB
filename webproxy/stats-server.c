@@ -2,6 +2,7 @@
 #include "mongoose.h"
 #include "stats-client-ips.h"
 #include "stats-discovery.h"
+#include "stats-resources.h"
 
 #include <ctype.h>
 #include <inttypes.h>
@@ -21,19 +22,26 @@
 #define HISTORY_HOURS 24
 #define SAMPLE_MS 30000
 
+struct discovery_sample {
+  struct native_proxy *proxies;
+  size_t count;
+  bool discovered, listeners_available;
+  unsigned char listeners[65536];
+};
+
 enum source_id { NATIVE, WEB, RELAY };
 static const char *const sources[] = {"native", "web", "relay"};
 
 enum counter {
   PID, ACTIVE, INCOMING, OUTGOING, READY, FAILURES, UPTIME, MEMORY, WORKERS,
   RUNNING, SAMPLED, SUPERVISOR, RX, TX, CLIENTS, SESSIONS, STREAMS,
-  SPECIAL_LIMIT, SPECIAL, HTTP, STARTED, COUNT
+  STALLED, SPECIAL_LIMIT, SPECIAL, HTTP, STARTED, COUNT
 };
 
 static const char *const counter_keys[] = {
   "pid", "active", "incoming", "outgoing", "ready", "connectionFailures",
   "uptime", "memory", "workers", "workersRunning", "workersSampled",
-  "supervisorPid", "rxBytes", "txBytes", "clientConnections", "sessions", "streams"
+  "supervisorPid", "rxBytes", "txBytes", "clientConnections", "sessions", "streams", "workersStalled"
 };
 
 static const char *const proxy_counters[COUNT][3] = {
@@ -44,7 +52,7 @@ static const char *const proxy_counters[COUNT][3] = {
   [FAILURES] = {"total_connect_failures"}, [UPTIME] = {"uptime"}, [MEMORY] = {"vmrss_bytes"},
   [WORKERS] = {"workers"}, [RUNNING] = {"workers_running"}, [SAMPLED] = {"workers_sampled"},
   [SUPERVISOR] = {"supervisor_pid"}, [RX] = {"tcp_readv_bytes"}, [TX] = {"tcp_writev_bytes"},
-  [CLIENTS] = {"active_client_connections"}, [SPECIAL] = {"total_special_connections"},
+  [CLIENTS] = {"active_client_connections"}, [STALLED] = {"workers_stalled"}, [SPECIAL] = {"total_special_connections"},
   [SPECIAL_LIMIT] = {"total_max_special_connections"}, [HTTP] = {"http_connections"}
 };
 
@@ -112,10 +120,20 @@ struct dashboard {
   struct native_instance *native;
   size_t native_count;
   const char *native_error;
+  struct discovery_sample *discovery, *discovery_job;
+  pthread_t discovery_thread;
+  atomic_bool discovery_done;
+  uint64_t next_discovery, discovery_deadline;
+  bool probing_native;
   struct client_ip_sample *client_ips, *client_ips_job;
   pthread_t client_ips_thread;
   atomic_bool client_ips_done;
   uint64_t next_client_ips;
+  struct resource_sample *resources, *resource_job;
+  pthread_t resource_thread;
+  atomic_bool resource_done;
+  uint64_t next_resources;
+  bool client_ips_failed;
   struct mg_str assets[sizeof(asset_types) / sizeof(*asset_types)];
   struct history history[HISTORY_HOURS][2];
   char key[KEY_SIZE + 1], db_path[PATH_MAX];
@@ -262,7 +280,8 @@ static bool parse_report(struct report *report, struct mg_str body) {
   }
   if (report->relay) return values[SESSIONS].rank || values[STREAMS].rank || values[RX].rank || values[TX].rank;
   report->partial = values[WORKERS].number &&
-      (values[RUNNING].number != values[WORKERS].number || values[SAMPLED].number != values[WORKERS].number);
+      (values[RUNNING].number != values[WORKERS].number || values[SAMPLED].number != values[WORKERS].number ||
+       values[STALLED].number);
   if (!values[CLIENTS].rank) {
     if (values[WORKERS].number) {
       values[INCOMING].rank = values[RX].rank = values[TX].rank = values[FAILURES].rank = 0;
@@ -346,11 +365,46 @@ static unsigned native_probe_families(unsigned port, const unsigned char listene
   return (int) port == web_port ? families & ~STATS_IPV4 : families;
 }
 
+static void free_discovery(struct discovery_sample *sample) {
+  if (!sample) return;
+  free(sample->proxies);
+  free(sample);
+}
+
+static void *run_discovery(void *context) {
+  struct dashboard *app = context;
+  struct discovery_sample *sample = app->discovery_job;
+  sample->discovered = discover_native_proxies(&sample->proxies, &sample->count);
+  sample->listeners_available = read_loopback_listeners(sample->listeners);
+  atomic_store(&app->discovery_done, true);
+  return NULL;
+}
+
+static void poll_discovery(struct dashboard *app, uint64_t now) {
+  if (app->discovery_job && atomic_load(&app->discovery_done)) {
+    pthread_join(app->discovery_thread, NULL);
+    free_discovery(app->discovery);
+    app->discovery = app->discovery_job;
+    app->discovery_job = NULL;
+  }
+  if (app->discovery_job || now < app->next_discovery) return;
+  app->next_discovery = now + SAMPLE_MS;
+  app->discovery_job = calloc(1, sizeof(*app->discovery_job));
+  if (!app->discovery_job) return;
+  atomic_store(&app->discovery_done, false);
+  if (pthread_create(&app->discovery_thread, NULL, run_discovery, app)) {
+    free_discovery(app->discovery_job);
+    app->discovery_job = NULL;
+  }
+}
+
 static void start_native_reports(struct dashboard *app, int web_port, uint64_t now) {
   clear_native(app);
-  struct native_proxy *proxies = NULL;
-  size_t count = 0;
-  bool discovered = discover_native_proxies(&proxies, &count);
+  const struct discovery_sample *sample = app->discovery;
+  const struct native_proxy *proxies = sample ? sample->proxies : NULL;
+  size_t count = sample ? sample->count : 0;
+  static const unsigned char no_listeners[65536];
+  const unsigned char *listeners = sample ? sample->listeners : no_listeners;
   struct native_proxy pinned = {.stats_first = app->native_port, .stats_last = app->native_port};
   if (app->native_port) {
     for (size_t i = 0; i < count; i++) {
@@ -362,23 +416,16 @@ static void start_native_reports(struct dashboard *app, int web_port, uint64_t n
     }
   }
   size_t capacity = app->native_port ? 1 : count;
-  app->native_error = discovered ? "no_native" : "discovery";
+  app->native_error = sample && sample->discovered ? "no_native" : "discovery";
   if (capacity) app->native = calloc(capacity, sizeof(*app->native));
   if (!app->native) {
     if (capacity) app->native_error = "discovery";
-    free(proxies);
     return;
   }
 
-  unsigned char listeners[65536] = {0};
-  bool checked_listeners = false, read_listeners = false;
   for (size_t i = 0; i < capacity; i++) {
     const struct native_proxy *proxy = app->native_port ? &pinned : &proxies[i];
     unsigned first = proxy->stats_first, last = proxy->stats_last;
-    if (first && !checked_listeners) {
-      read_listeners = read_loopback_listeners(listeners);
-      checked_listeners = true;
-    }
     if (!app->native_port && first && first == last && (int) first == web_port &&
         !(listeners[first] & STATS_IPV6)) continue;
     struct native_instance *instance = &app->native[app->native_count++];
@@ -396,7 +443,7 @@ static void start_native_reports(struct dashboard *app, int web_port, uint64_t n
       unsigned families = native_probe_families(port, listeners, ranged, web_port);
       matches += !!(families & STATS_IPV4) + !!(families & STATS_IPV6);
     }
-    instance->unavailable.error = ranged && !read_listeners ? "discovery" : "offline";
+    instance->unavailable.error = ranged && (!sample || !sample->listeners_available) ? "discovery" : "offline";
     if (!matches) continue;
     instance->reports = calloc(matches, sizeof(*instance->reports));
     if (!instance->reports) continue;
@@ -410,7 +457,6 @@ static void start_native_reports(struct dashboard *app, int web_port, uint64_t n
       }
     }
   }
-  free(proxies);
 }
 
 static void remove_web_instance(struct dashboard *app) {
@@ -514,18 +560,82 @@ static void start_client_ips(struct dashboard *app, uint64_t now) {
 static void poll_client_ips(struct dashboard *app) {
   if (app->client_ips_job && atomic_load(&app->client_ips_done)) {
     pthread_join(app->client_ips_thread, NULL);
-    free(app->client_ips);
-    app->client_ips = app->client_ips_job;
+    app->client_ips_failed = !app->client_ips_job->available;
+    if (!app->client_ips || app->client_ips_job->available) {
+      free(app->client_ips);
+      app->client_ips = app->client_ips_job;
+    } else {
+      free(app->client_ips_job);
+    }
     app->client_ips_job = NULL;
+  }
+}
+
+static bool resource_target(struct proxy_resources *group, const struct report *report) {
+  uint64_t pid = report->values[PID].number, supervisor = report->values[SUPERVISOR].number;
+  uint64_t workers = report->values[WORKERS].number;
+  if (report->error || !pid || pid > INT_MAX || supervisor > INT_MAX ||
+      workers > RESOURCE_MAX_WORKERS || (workers && !supervisor)) return false;
+  group->stats.pid = (int) pid;
+  group->supervisor.pid = (int) supervisor;
+  group->generation = report->worker_generation;
+  group->workers = (size_t) workers;
+  for (struct mg_str remaining = report->raw; remaining.len;) {
+    struct mg_str line = next_line(&remaining);
+    if (line.len < 13 || memcmp(line.buf, "worker_", 7)) continue;
+    const char *tab = memchr(line.buf, '\t', line.len);
+    if (!tab || tab - line.buf < 12 || memcmp(tab - 4, "_pid", 4)) continue;
+    uint64_t index, worker;
+    size_t after_tab = (size_t) (tab + 1 - line.buf);
+    if (decimal(mg_str_n(line.buf + 7, (size_t) (tab - line.buf - 11)), &index) && index < workers &&
+        decimal(trim(mg_str_n(tab + 1, line.len - after_tab)), &worker) && worker <= INT_MAX) {
+      group->worker[index].pid = (int) worker;
+    }
+  }
+  return true;
+}
+
+static void *run_resources(void *context) {
+  struct dashboard *app = context;
+  collect_resources(app->resource_job);
+  atomic_store(&app->resource_done, true);
+  return NULL;
+}
+
+static void start_resources(struct dashboard *app, uint64_t now) {
+  if (app->resource_job || now < app->next_resources) return;
+  app->next_resources = now + SAMPLE_MS;
+  size_t capacity = app->native_count + 1;
+  struct resource_sample *sample = calloc(1, sizeof(*sample) + capacity * sizeof(sample->groups[0]));
+  if (!sample) return;
+  for (size_t i = 0; i < app->native_count; i++) {
+    sample->count += resource_target(&sample->groups[sample->count], native_report(&app->native[i]));
+  }
+  sample->count += resource_target(&sample->groups[sample->count], &app->web);
+  app->resource_job = sample;
+  atomic_store(&app->resource_done, false);
+  if (pthread_create(&app->resource_thread, NULL, run_resources, app)) {
+    free(sample);
+    app->resource_job = NULL;
+  }
+}
+
+static void poll_resources(struct dashboard *app) {
+  if (app->resource_job && atomic_load(&app->resource_done)) {
+    pthread_join(app->resource_thread, NULL);
+    free(app->resources);
+    app->resources = app->resource_job;
+    app->resource_job = NULL;
   }
 }
 
 static void start_sample(struct dashboard *app, uint64_t now) {
   int web_port = app->native_only ? 0 : app->env_path ? web_port_from_env(app->env_path) : app->web_port;
   app->sampling = true;
+  app->probing_native = false;
+  app->discovery_deadline = now + 2000;
   start_report(app, &app->web, web_port, 0, false, false, now);
   start_report(app, &app->relay, app->native_only ? 0 : app->relay_port, 0, true, false, now);
-  start_native_reports(app, web_port, now);
 }
 
 static bool write_sample(sqlite3 *db, uint64_t count, int source, time_t hour) {
@@ -683,7 +793,8 @@ static void write_time(FILE *out, const char *name, time_t t) {
   }
 }
 
-static void write_report(FILE *out, const struct report *report, const struct observation *o) {
+static void write_report(FILE *out, const struct report *report, const struct observation *o,
+                         const struct resource_sample *resources) {
   if (o) {
     write_time(out, "lastSuccess", o->success);
     write_time(out, "lastFailureSeen", o->last_failure);
@@ -697,12 +808,28 @@ static void write_report(FILE *out, const struct report *report, const struct ob
   bool comma = false;
   for (unsigned j = 0; j < sizeof(counter_keys) / sizeof(*counter_keys); j++) {
     if (report->values[j].rank && !(report->partial && !report->values[SAMPLED].number &&
-        ((j <= FAILURES && j != PID) || j >= RX))) {
+        ((j <= FAILURES && j != PID) || (j >= RX && j < STALLED)))) {
       fprintf(out, "%s\"%s\":%" PRIu64, comma ? "," : "", counter_keys[j], report->values[j].number);
       comma = true;
     }
   }
-  fputs("},\"raw\":", out);
+  fputs("}", out);
+  if (resources && !report->relay) {
+    for (size_t i = 0; i < resources->count; i++) {
+      const struct proxy_resources *group = &resources->groups[i];
+      if ((uint64_t) group->stats.pid == report->values[PID].number &&
+          (uint64_t) group->supervisor.pid == report->values[SUPERVISOR].number &&
+          group->generation == report->worker_generation && group->workers == report->values[WORKERS].number) {
+        fputs(",\"resources\":{", out);
+        write_time(out, "sampledAt", resources->sampled_at);
+        fprintf(out, "\"stale\":%s,\"processes\":", time(NULL) - resources->sampled_at > 60 ? "true" : "false");
+        write_resource_group(out, group);
+        fputc('}', out);
+        break;
+      }
+    }
+  }
+  fputs(",\"raw\":", out);
   write_json_string(out, report->raw);
 }
 
@@ -719,7 +846,8 @@ static void write_client_ips(FILE *out, const struct dashboard *app) {
   }
   char sampled[32];
   utc_time(sample->sampled_at, sampled);
-  fprintf(out, "{\"available\":true,\"sampledAt\":\"%s\",\"unique\":%zu,\"twoWay\":%zu,\"ports\":[",
+  fprintf(out, "{\"available\":true,\"stale\":%s,\"sampledAt\":\"%s\",\"unique\":%zu,\"twoWay\":%zu,\"ports\":[",
+          app->client_ips_failed || time(NULL) - sample->sampled_at > 60 ? "true" : "false",
           sampled, sample->total.unique, sample->total.two_way);
   for (size_t i = 0; i < sample->count; i++) {
     const struct client_ip_port *port = &sample->ports[i];
@@ -748,7 +876,7 @@ static void serialize(struct dashboard *app, time_t sampled, struct native_total
   if (native.reporting && native.complete == app->native_count) app->native_success = sampled;
   if (app->native_count != 1) write_time(out, "lastSuccess", app->native_success);
   if (app->native_count == 1) {
-    write_report(out, native_report(&app->native[0]), native_observation(app, &app->native[0]));
+    write_report(out, native_report(&app->native[0]), native_observation(app, &app->native[0]), app->resources);
   } else if (native.reporting) {
     fprintf(out, "\"available\":true,\"partial\":%s,\"values\":{\"clientConnections\":%" PRIu64 "}",
             native.complete == app->native_count ? "false" : "true", native.connections);
@@ -756,9 +884,9 @@ static void serialize(struct dashboard *app, time_t sampled, struct native_total
     fprintf(out, "\"available\":false,\"reason\":\"%s\"", app->native_count ? "offline" : app->native_error);
   }
   fputs("},\"web\":{", out);
-  write_report(out, &app->web, &app->web_seen);
+  write_report(out, &app->web, &app->web_seen, app->resources);
   fputs("},\"relay\":{", out);
-  write_report(out, &app->relay, &app->relay_seen);
+  write_report(out, &app->relay, &app->relay_seen, NULL);
   fprintf(out, "}},\"nativeSummary\":{\"reporting\":%zu,\"complete\":%zu,\"count\":%zu",
           native.reporting, native.complete, app->native_count);
   if (native.reporting) fprintf(out, ",\"clientConnections\":%" PRIu64, native.connections);
@@ -779,11 +907,18 @@ static void serialize(struct dashboard *app, time_t sampled, struct native_total
       fprintf(out, "%s%u", j ? "," : "", (unsigned) instance->proxy.client_ports[j]);
     }
     fputs("],", out);
-    write_report(out, report, native_observation(app, instance));
+    write_report(out, report, native_observation(app, instance), app->resources);
     fputc('}', out);
   }
   fputc(']', out);
   write_client_ips(out, app);
+  if (app->resources) {
+    fputs(",\"systemResources\":{", out);
+    write_time(out, "sampledAt", app->resources->sampled_at);
+    fprintf(out, "\"stale\":%s,\"values\":", sampled - app->resources->sampled_at > 60 ? "true" : "false");
+    write_resource_system(out, app->resources);
+    fputc('}', out);
+  }
   fputs(",\"history\":", out);
   if (app->history_available) {
     fputc('[', out);
@@ -915,9 +1050,16 @@ static bool report_pending(struct report *report, uint64_t now) {
 
 static void poll_stats(struct dashboard *app) {
   uint64_t now = mg_millis();
+  poll_discovery(app, now);
   poll_client_ips(app);
+  poll_resources(app);
   if (!app->sampling && *app->db_path && now >= app->next_history) start_sample(app, now);
   if (!app->sampling) return;
+  if (!app->probing_native) {
+    if (!app->discovery && app->discovery_job && now < app->discovery_deadline) return;
+    start_native_reports(app, app->web.port, now);
+    app->probing_native = true;
+  }
   bool pending = report_pending(&app->web, now);
   pending |= report_pending(&app->relay, now);
   for (size_t i = 0; i < app->native_count; i++) {
@@ -928,6 +1070,7 @@ static void poll_stats(struct dashboard *app) {
 
   remove_web_instance(app);
   start_client_ips(app, now);
+  start_resources(app, now);
   struct native_total native = total_native(app);
   time_t sampled = time(NULL);
   if (*app->db_path && now >= app->next_history) {
@@ -948,7 +1091,9 @@ static void poll_stats(struct dashboard *app) {
 int main(int argc, char **argv) {
   const char *config = NULL, *assets = NULL;
   struct dashboard app = {0};
+  atomic_init(&app.discovery_done, false);
   atomic_init(&app.client_ips_done, false);
+  atomic_init(&app.resource_done, false);
   for (int i = 1; i + 1 < argc; i += 2) {
     if (!strcmp(argv[i], "--config")) config = argv[i + 1];
     else if (!strcmp(argv[i], "--assets")) assets = argv[i + 1];
@@ -979,7 +1124,13 @@ int main(int argc, char **argv) {
     mg_mgr_poll(&app.mgr, 100);
   }
   mg_mgr_free(&app.mgr);
+  if (app.discovery_job) pthread_join(app.discovery_thread, NULL);
+  free_discovery(app.discovery_job);
+  free_discovery(app.discovery);
   if (app.client_ips_job) pthread_join(app.client_ips_thread, NULL);
+  if (app.resource_job) pthread_join(app.resource_thread, NULL);
+  free(app.resource_job);
+  free(app.resources);
   free(app.client_ips_job);
   free(app.client_ips);
   clear_native(&app);

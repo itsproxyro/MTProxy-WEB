@@ -85,7 +85,8 @@ function renderService(card, source) {
   lastSeen(card, source);
   const ok = source?.available;
   const info = source?.values ?? {};
-  markStatus(card, source, source?.partial ? "Incomplete worker sample" :
+  markStatus(card, source, info.workersStalled > 0 ? "Worker stalled" :
+    source?.partial ? "Incomplete worker sample" :
     source?.failureDelta > 0 ? "New connection failures" : "");
   card.querySelector(".summary").hidden = !ok;
   const message = card.querySelector(".service-message");
@@ -114,6 +115,23 @@ function renderService(card, source) {
       ["Workers running", format(info.workersRunning) + " / " + format(info.workers)]);
     if (info.workersSampled !== undefined) {
       details.push(["Workers sampled", format(info.workersSampled)]);
+    }
+  }
+  if (source.resources) {
+    const {processes, sampledAt, stale} = source.resources;
+    details.push([stale ? "Stale resource sample" : processes.partial ? "Partial resource sample" : "Resource sample",
+      timestamp(sampledAt)],
+      ["Process group PSS", bytes(processes.processGroupPssBytes)]);
+    if (info.workers) {
+      details.push(["Supervisor RSS", bytes(processes.supervisor?.rssBytes)],
+        ["Worker RSS sum", bytes(processes.workerRssSumBytes)]);
+    }
+    for (const [index, worker] of processes.workers.entries()) {
+      if (!worker) continue;
+      const label = "Worker " + (index + 1) + " (PID " + worker.pid + ")";
+      details.push([label + " RSS", bytes(worker.rssBytes)],
+        [label + " PSS", bytes(worker.pssBytes)],
+        [label + " open descriptors", format(worker.openFds) + " / " + format(worker.nofileSoft)]);
     }
   }
   entries(card.querySelector(".metrics"), details);
@@ -159,7 +177,7 @@ function renderClientIps(report, total) {
     reporting.textContent = format(complete) + " of " + format(total.count) + " native instances fully sampled.";
   }
   select("#client-ips-overview").hidden = !report?.available;
-  select("#client-ips-status").textContent = report?.available ? "IP sample · " + timestamp(report.sampledAt)
+  select("#client-ips-status").textContent = report?.available ? (report.stale ? "Stale IP sample · " : "IP sample · ") + timestamp(report.sampledAt)
     : report?.reason === "sampling" ? "Collecting client IPs…" : "Client IP sample unavailable.";
   if (!report?.available) return;
   select("#client-ips-two-way").textContent = format(report.twoWay);
