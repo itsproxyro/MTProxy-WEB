@@ -16,6 +16,7 @@ struct native_proxy {
 
 bool discover_native_proxies(struct native_proxy **proxies, size_t *count);
 int native_proxy_parent(int pid);
-bool read_loopback_listeners(bool ports[65536]);
+enum { STATS_IPV4 = 1, STATS_IPV6 = 2 };
+bool read_loopback_listeners(unsigned char ports[65536]);
 
 #endif

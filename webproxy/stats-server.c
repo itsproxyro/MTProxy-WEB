@@ -74,7 +74,7 @@ struct report {
   struct mg_connection *connection;
   uint64_t deadline;
   int port, proxy_pid;
-  bool relay, finished;
+  bool relay, finished, ipv6, partial;
   const char *error;
   struct mg_str raw;
   struct value values[COUNT];
@@ -89,7 +89,7 @@ struct native_instance {
 
 struct native_total {
   uint64_t connections;
-  size_t reporting;
+  size_t reporting, complete;
 };
 
 struct history {
@@ -261,12 +261,8 @@ static bool parse_report(struct report *report, struct mg_str body) {
     }
   }
   if (report->relay) return values[SESSIONS].rank || values[STREAMS].rank || values[RX].rank || values[TX].rank;
-  if (values[WORKERS].number && (!values[RUNNING].rank || !values[SAMPLED].rank ||
-      values[RUNNING].number != values[WORKERS].number ||
-      values[SAMPLED].number != values[WORKERS].number)) {
-    report->error = "incomplete";
-    return false;
-  }
+  report->partial = values[WORKERS].number &&
+      (values[RUNNING].number != values[WORKERS].number || values[SAMPLED].number != values[WORKERS].number);
   if (!values[CLIENTS].rank) {
     if (values[WORKERS].number) {
       values[INCOMING].rank = values[RX].rank = values[TX].rank = values[FAILURES].rank = 0;
@@ -293,8 +289,8 @@ static bool report_from_proxy(const struct report *report, int expected_pid) {
 static void probe_event(struct mg_connection *connection, int event, void *data) {
   struct report *report = connection->fn_data;
   if (event == MG_EV_CONNECT) {
-    mg_printf(connection, "GET %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nConnection: close\r\n\r\n",
-              report->relay ? "/metrics" : "/stats", report->port);
+    mg_printf(connection, "GET %s HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n\r\n",
+              report->relay ? "/metrics" : "/stats", report->ipv6 ? "[::1]" : "127.0.0.1", report->port);
   } else if (event == MG_EV_HTTP_MSG && !report->finished) {
     struct mg_http_message *response = data;
     struct mg_str *length_header = mg_http_get_header(response, "Content-Length");
@@ -318,15 +314,15 @@ static void probe_event(struct mg_connection *connection, int event, void *data)
 }
 
 static void start_report(struct dashboard *app, struct report *report, int port, int pid,
-                         bool relay, uint64_t now) {
+                         bool relay, bool ipv6, uint64_t now) {
   free((void *) report->raw.buf);
-  *report = (struct report) {.port = port, .proxy_pid = pid, .relay = relay, .deadline = now + 1500};
+  *report = (struct report) {.port = port, .proxy_pid = pid, .relay = relay, .ipv6 = ipv6, .deadline = now + 1500};
   if (port <= 0) {
     report->error = port < 0 ? "configuration" : "unconfigured";
     return;
   }
   char url[64];
-  snprintf(url, sizeof(url), "http://127.0.0.1:%d", port);
+  snprintf(url, sizeof(url), "http://%s:%d", ipv6 ? "[::1]" : "127.0.0.1", port);
   report->error = "offline";
   report->connection = mg_http_connect(&app->mgr, url, probe_event, report);
 }
@@ -341,6 +337,13 @@ static void clear_native(struct dashboard *app) {
   free(app->native);
   app->native = NULL;
   app->native_count = 0;
+}
+
+static unsigned native_probe_families(unsigned port, const unsigned char listeners[65536], bool ranged, int web_port) {
+  unsigned families = listeners[port];
+  if (!families && !ranged) families = STATS_IPV4;
+  // The WEB backend is probed separately on IPv4. A native IPv6 listener can use the same port.
+  return (int) port == web_port ? families & ~STATS_IPV4 : families;
 }
 
 static void start_native_reports(struct dashboard *app, int web_port, uint64_t now) {
@@ -367,37 +370,43 @@ static void start_native_reports(struct dashboard *app, int web_port, uint64_t n
     return;
   }
 
-  bool listeners[65536] = {0};
+  unsigned char listeners[65536] = {0};
   bool checked_listeners = false, read_listeners = false;
   for (size_t i = 0; i < capacity; i++) {
     const struct native_proxy *proxy = app->native_port ? &pinned : &proxies[i];
     unsigned first = proxy->stats_first, last = proxy->stats_last;
-    if (!app->native_port && first && first == last && (int) first == web_port) continue;
+    if (first && !checked_listeners) {
+      read_listeners = read_loopback_listeners(listeners);
+      checked_listeners = true;
+    }
+    if (!app->native_port && first && first == last && (int) first == web_port &&
+        !(listeners[first] & STATS_IPV6)) continue;
     struct native_instance *instance = &app->native[app->native_count++];
     instance->proxy = *proxy;
     instance->unavailable.error = "unconfigured";
     if (!first) continue;
-    if (app->native_port == web_port && app->native_port) {
+    if (app->native_port == web_port && app->native_port && !(listeners[first] & STATS_IPV6)) {
       instance->unavailable.port = app->native_port;
       instance->unavailable.error = "port_conflict";
       continue;
     }
     bool ranged = first != last;
-    if (ranged && !checked_listeners) {
-      read_listeners = read_loopback_listeners(listeners);
-      checked_listeners = true;
-    }
     size_t matches = 0;
     for (unsigned port = first; port <= last; port++) {
-      if ((int) port != web_port && (!ranged || listeners[port])) matches++;
+      unsigned families = native_probe_families(port, listeners, ranged, web_port);
+      matches += !!(families & STATS_IPV4) + !!(families & STATS_IPV6);
     }
     instance->unavailable.error = ranged && !read_listeners ? "discovery" : "offline";
     if (!matches) continue;
     instance->reports = calloc(matches, sizeof(*instance->reports));
     if (!instance->reports) continue;
     for (unsigned port = first; port <= last; port++) {
-      if ((int) port != web_port && (!ranged || listeners[port])) {
-        start_report(app, &instance->reports[instance->count++], (int) port, proxy->pid, false, now);
+      unsigned families = native_probe_families(port, listeners, ranged, web_port);
+      if (families & STATS_IPV4) {
+        start_report(app, &instance->reports[instance->count++], (int) port, proxy->pid, false, false, now);
+      }
+      if (families & STATS_IPV6) {
+        start_report(app, &instance->reports[instance->count++], (int) port, proxy->pid, false, true, now);
       }
     }
   }
@@ -409,7 +418,7 @@ static void remove_web_instance(struct dashboard *app) {
   size_t kept = 0;
   for (size_t i = 0; i < app->native_count; i++) {
     struct native_instance *instance = &app->native[i];
-    if (report_from_proxy(&app->web, instance->proxy.pid)) {
+    if (instance->proxy.pid && report_from_proxy(&app->web, instance->proxy.pid)) {
       free_instance(instance);
     } else {
       app->native[kept++] = *instance;
@@ -419,9 +428,14 @@ static void remove_web_instance(struct dashboard *app) {
 }
 
 static const struct report *native_report(const struct native_instance *instance) {
+  const struct report *partial = NULL;
   for (size_t j = 0; j < instance->count; j++) {
-    if (!instance->reports[j].error) return &instance->reports[j];
+    const struct report *report = &instance->reports[j];
+    if (report->error) continue;
+    if (!report->partial) return report;
+    if (!partial || report->values[SAMPLED].number > partial->values[SAMPLED].number) partial = report;
   }
+  if (partial) return partial;
   if (instance->count == 1 && instance->proxy.stats_first == instance->proxy.stats_last) {
     return &instance->reports[0];
   }
@@ -431,8 +445,7 @@ static const struct report *native_report(const struct native_instance *instance
 static bool client_count(const struct report *report, uint64_t *count) {
   const struct value *values = report->values;
   if (report->error || !values[CLIENTS].rank || values[CLIENTS].number > INT_MAX ||
-      (values[WORKERS].number && (values[SAMPLED].number != values[WORKERS].number ||
-       values[RUNNING].number != values[WORKERS].number))) return false;
+      (report->partial && !values[SAMPLED].number)) return false;
   *count = values[CLIENTS].number;
   return true;
 }
@@ -441,9 +454,11 @@ static struct native_total total_native(const struct dashboard *app) {
   struct native_total total = {0};
   for (size_t i = 0; i < app->native_count; i++) {
     uint64_t count;
-    if (client_count(native_report(&app->native[i]), &count) && count <= UINT64_MAX - total.connections) {
+    const struct report *report = native_report(&app->native[i]);
+    if (client_count(report, &count) && count <= UINT64_MAX - total.connections) {
       total.connections += count;
       total.reporting++;
+      total.complete += !report->partial;
     }
   }
   return total;
@@ -502,15 +517,14 @@ static void poll_client_ips(struct dashboard *app) {
     free(app->client_ips);
     app->client_ips = app->client_ips_job;
     app->client_ips_job = NULL;
-    app->cache_until = 0;
   }
 }
 
 static void start_sample(struct dashboard *app, uint64_t now) {
   int web_port = app->native_only ? 0 : app->env_path ? web_port_from_env(app->env_path) : app->web_port;
   app->sampling = true;
-  start_report(app, &app->web, web_port, 0, false, now);
-  start_report(app, &app->relay, app->native_only ? 0 : app->relay_port, 0, true, now);
+  start_report(app, &app->web, web_port, 0, false, false, now);
+  start_report(app, &app->relay, app->native_only ? 0 : app->relay_port, 0, true, false, now);
   start_native_reports(app, web_port, now);
 }
 
@@ -578,11 +592,11 @@ static void save_history(struct dashboard *app, time_t sampled, struct native_to
             sqlite3_busy_timeout(db, 200) == SQLITE_OK &&
             sqlite3_exec(db, create, NULL, NULL, NULL) == SQLITE_OK &&
             sqlite3_exec(db, "BEGIN", NULL, NULL, NULL) == SQLITE_OK;
-  if (ok && native.reporting && native.reporting == app->native_count) {
+  if (ok && native.reporting && native.complete == app->native_count) {
     ok = save_slot(db, native.connections, NATIVE, sampled);
   }
   uint64_t web;
-  if (ok && client_count(&app->web, &web)) ok = save_slot(db, web, WEB, sampled);
+  if (ok && !app->web.partial && client_count(&app->web, &web)) ok = save_slot(db, web, WEB, sampled);
   if (ok && sqlite3_exec(db, prune, NULL, NULL, NULL) == SQLITE_OK &&
       read_history(db, hour, result) && sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK) {
     memcpy(app->history, result, sizeof(result));
@@ -630,6 +644,10 @@ static void observe(struct observation *o, const struct report *r, time_t now) {
   const struct value *v = r->values;
   o->has_delta = false;
   if (r->error) return;
+  if (r->partial) {
+    o->baseline = false;
+    return;
+  }
   bool reset = o->pid != v[PID].number || o->supervisor != v[SUPERVISOR].number ||
                o->start != v[STARTED].number || o->workers != r->worker_generation ||
                o->uptime > v[UPTIME].number || o->failures > v[FAILURES].number;
@@ -675,10 +693,11 @@ static void write_report(FILE *out, const struct report *report, const struct ob
     fprintf(out, "\"available\":false,\"reason\":\"%s\"", report->error);
     return;
   }
-  fputs("\"available\":true,\"values\":{", out);
+  fprintf(out, "\"available\":true,\"partial\":%s,\"values\":{", report->partial ? "true" : "false");
   bool comma = false;
   for (unsigned j = 0; j < sizeof(counter_keys) / sizeof(*counter_keys); j++) {
-    if (report->values[j].rank) {
+    if (report->values[j].rank && !(report->partial && !report->values[SAMPLED].number &&
+        ((j <= FAILURES && j != PID) || j >= RX))) {
       fprintf(out, "%s\"%s\":%" PRIu64, comma ? "," : "", counter_keys[j], report->values[j].number);
       comma = true;
     }
@@ -726,12 +745,13 @@ static void serialize(struct dashboard *app, time_t sampled, struct native_total
     struct observation *o = native_observation(app, &app->native[i]);
     if (o) observe(o, native_report(&app->native[i]), sampled);
   }
-  if (native.reporting && native.reporting == app->native_count) app->native_success = sampled;
+  if (native.reporting && native.complete == app->native_count) app->native_success = sampled;
   if (app->native_count != 1) write_time(out, "lastSuccess", app->native_success);
   if (app->native_count == 1) {
     write_report(out, native_report(&app->native[0]), native_observation(app, &app->native[0]));
   } else if (native.reporting) {
-    fprintf(out, "\"available\":true,\"values\":{\"clientConnections\":%" PRIu64 "}", native.connections);
+    fprintf(out, "\"available\":true,\"partial\":%s,\"values\":{\"clientConnections\":%" PRIu64 "}",
+            native.complete == app->native_count ? "false" : "true", native.connections);
   } else {
     fprintf(out, "\"available\":false,\"reason\":\"%s\"", app->native_count ? "offline" : app->native_error);
   }
@@ -739,7 +759,8 @@ static void serialize(struct dashboard *app, time_t sampled, struct native_total
   write_report(out, &app->web, &app->web_seen);
   fputs("},\"relay\":{", out);
   write_report(out, &app->relay, &app->relay_seen);
-  fprintf(out, "}},\"nativeSummary\":{\"reporting\":%zu,\"count\":%zu", native.reporting, app->native_count);
+  fprintf(out, "}},\"nativeSummary\":{\"reporting\":%zu,\"complete\":%zu,\"count\":%zu",
+          native.reporting, native.complete, app->native_count);
   if (native.reporting) fprintf(out, ",\"clientConnections\":%" PRIu64, native.connections);
   fputs("},\"nativeInstances\":[", out);
   for (size_t i = 0; i < app->native_count; i++) {

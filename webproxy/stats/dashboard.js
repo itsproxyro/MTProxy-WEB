@@ -85,7 +85,8 @@ function renderService(card, source) {
   lastSeen(card, source);
   const ok = source?.available;
   const info = source?.values ?? {};
-  markStatus(card, source, source?.failureDelta > 0 ? "New connection failures" : "");
+  markStatus(card, source, source?.partial ? "Incomplete worker sample" :
+    source?.failureDelta > 0 ? "New connection failures" : "");
   card.querySelector(".summary").hidden = !ok;
   const message = card.querySelector(".service-message");
   const count = info.clientConnections;
@@ -153,8 +154,9 @@ function renderClientIps(report, total) {
   if (hasNative) {
     select("#native-tcp-total").textContent = format(total.clientConnections);
     const reporting = select("#native-tcp-reporting");
-    reporting.hidden = total.reporting >= total.count;
-    reporting.textContent = format(total.reporting) + " of " + format(total.count) + " native instances reporting.";
+    const complete = total.complete ?? total.reporting;
+    reporting.hidden = complete >= total.count;
+    reporting.textContent = format(complete) + " of " + format(total.count) + " native instances fully sampled.";
   }
   select("#client-ips-overview").hidden = !report?.available;
   select("#client-ips-status").textContent = report?.available ? "IP sample · " + timestamp(report.sampledAt)

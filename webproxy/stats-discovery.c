@@ -5,9 +5,16 @@
 #include <dirent.h>
 #include <errno.h>
 #include <limits.h>
+#include <linux/inet_diag.h>
+#include <linux/netlink.h>
+#include <linux/sock_diag.h>
+#include <netinet/tcp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
 
 static FILE *open_proc(int pid, const char *name) {
   char path[64];
@@ -170,15 +177,89 @@ bool discover_native_proxies(struct native_proxy **proxies, size_t *count) {
   return ok;
 }
 
-bool read_loopback_listeners(bool ports[65536]) {
-  FILE *file = fopen("/proc/net/tcp", "re");
+static bool read_listener_file(const char *path, unsigned char family, unsigned char ports[65536]) {
+  FILE *file = fopen(path, "re");
   if (!file) return false;
   char line[256];
   while (fgets(line, sizeof(line), file)) {
-    unsigned address, port, state;
-    if (sscanf(line, "%*d: %8x:%4x %*s %2x", &address, &port, &state) == 3 &&
-        address == htonl(INADDR_LOOPBACK) && state == 0x0a) ports[port] = true;
+    char address[33];
+    unsigned port, state;
+    if (sscanf(line, "%*d: %32[0-9A-Fa-f]:%4x %*s %2x", address, &port, &state) != 3 || state != 0x0a) continue;
+    if (family == STATS_IPV4) {
+      unsigned local;
+      if (sscanf(address, "%8x", &local) == 1 && local == htonl(INADDR_LOOPBACK)) ports[port] |= family;
+    } else {
+      struct in6_addr local;
+      uint32_t words[4];
+      if (sscanf(address, "%8x%8x%8x%8x", &words[0], &words[1], &words[2], &words[3]) != 4) continue;
+      memcpy(&local, words, sizeof(local));
+      if (IN6_IS_ADDR_LOOPBACK(&local)) ports[port] |= family;
+      if (IN6_IS_ADDR_V4MAPPED(&local) && words[3] == htonl(INADDR_LOOPBACK)) ports[port] |= STATS_IPV4;
+    }
   }
+  bool ok = !ferror(file);
   fclose(file);
-  return true;
+  return ok;
+}
+
+// Request only listening sockets. A /proc/net/tcp scan also walks every established connection.
+static bool read_listener_dump(int fd, int family, unsigned char ports[65536]) {
+  const struct sockaddr_nl kernel = {.nl_family = AF_NETLINK};
+  const struct {
+    struct nlmsghdr header;
+    struct inet_diag_req_v2 query;
+  } request = {
+    .header = {.nlmsg_len = NLMSG_LENGTH(sizeof(struct inet_diag_req_v2)), .nlmsg_type = SOCK_DIAG_BY_FAMILY,
+               .nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP, .nlmsg_seq = (unsigned) family},
+    .query = {.sdiag_family = family, .sdiag_protocol = IPPROTO_TCP, .idiag_states = 1U << TCP_LISTEN},
+  };
+  if (sendto(fd, &request, request.header.nlmsg_len, 0, (const void *) &kernel, sizeof(kernel)) !=
+      (ssize_t) request.header.nlmsg_len) return false;
+
+  union { struct nlmsghdr alignment; unsigned char data[32768]; } buffer;
+  for (;;) {
+    struct sockaddr_nl sender = {0};
+    struct iovec iov = {.iov_base = buffer.data, .iov_len = sizeof(buffer.data)};
+    struct msghdr received = {.msg_name = &sender, .msg_namelen = sizeof(sender), .msg_iov = &iov, .msg_iovlen = 1};
+    ssize_t length = recvmsg(fd, &received, 0);
+    if (length <= 0 || sender.nl_pid || (received.msg_flags & MSG_TRUNC)) return false;
+    int remaining = (int) length;
+    for (const struct nlmsghdr *msg = (const void *) buffer.data; NLMSG_OK(msg, remaining); msg = NLMSG_NEXT(msg, remaining)) {
+      if (msg->nlmsg_seq != (unsigned) family || (msg->nlmsg_flags & NLM_F_DUMP_INTR)) return false;
+      if (msg->nlmsg_type == NLMSG_DONE) {
+        int error = 0;
+        if (msg->nlmsg_len >= NLMSG_LENGTH(sizeof(error))) memcpy(&error, NLMSG_DATA(msg), sizeof(error));
+        return error == 0;
+      }
+      if (msg->nlmsg_type != SOCK_DIAG_BY_FAMILY || msg->nlmsg_len < NLMSG_LENGTH(sizeof(struct inet_diag_msg))) return false;
+      const struct inet_diag_msg *info = NLMSG_DATA(msg);
+      if (info->idiag_family != family || info->idiag_state != TCP_LISTEN) continue;
+      unsigned port = ntohs(info->id.idiag_sport);
+      if (family == AF_INET) {
+        if (info->id.idiag_src[0] == htonl(INADDR_LOOPBACK)) ports[port] |= STATS_IPV4;
+      } else {
+        struct in6_addr local;
+        memcpy(&local, info->id.idiag_src, sizeof(local));
+        if (IN6_IS_ADDR_LOOPBACK(&local)) ports[port] |= STATS_IPV6;
+        if (IN6_IS_ADDR_V4MAPPED(&local) && info->id.idiag_src[3] == htonl(INADDR_LOOPBACK)) ports[port] |= STATS_IPV4;
+      }
+    }
+    if (remaining) return false;
+  }
+}
+
+bool read_loopback_listeners(unsigned char ports[65536]) {
+  bool ipv4 = false, ipv6 = false;
+  int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_SOCK_DIAG);
+  if (fd >= 0) {
+    const struct timeval timeout = {.tv_usec = 100000};
+    if (!setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout))) {
+      ipv4 = read_listener_dump(fd, AF_INET, ports);
+      if (ipv4) ipv6 = read_listener_dump(fd, AF_INET6, ports);
+    }
+    close(fd);
+  }
+  if (!ipv4) ipv4 = read_listener_file("/proc/net/tcp", STATS_IPV4, ports);
+  if (!ipv6) ipv6 = read_listener_file("/proc/net/tcp6", STATS_IPV6, ports);
+  return ipv4 || ipv6;
 }
