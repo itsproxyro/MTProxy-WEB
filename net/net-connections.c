@@ -424,8 +424,13 @@ void fail_connection_no_buffers (connection_job_t C) /* {{{ */ {
 int cpu_server_read_write (connection_job_t C) /* {{{ */ {
   struct connection_info *c = CONN_INFO (C);
 
-  c->type->reader (C);
-  c->type->writer (C);
+  if (c->type->reader (C) >= 0 && !(c->flags & (C_ERROR | C_NET_FAILED))) {
+    c->type->writer (C);
+  }
+  if (c->flags & C_PROXY_CLIENT) {
+    long long buffered = (long long) c->in.total_bytes + c->in_u.total_bytes + c->out.total_bytes + c->out_p.total_bytes;
+    __atomic_store_n (&c->buffered_cpu_bytes, buffered, __ATOMIC_RELAXED);
+  }
   return 0;
 }
 /* }}} */
@@ -1005,6 +1010,15 @@ int net_server_socket_reader (socket_connection_job_t C) /* {{{ */ {
 }
 /* }}} */
 
+// Every handoff to the socket queue is credited before it can be written by the IO job.
+void queue_socket_output (socket_connection_job_t S, struct raw_message *raw) {
+  struct socket_connection_info *s = SOCKET_CONN_INFO (S);
+  if (s->flags & C_PROXY_CLIENT) {
+    __atomic_fetch_add (&CONN_INFO(s->conn)->queued_socket_out_bytes, raw->total_bytes, __ATOMIC_RELAXED);
+  }
+  mpq_push_w (s->out_packet_queue, raw, 0);
+}
+
 /* 
   Get data from out raw message and writes it to socket 
 */
@@ -1067,6 +1081,9 @@ int net_server_socket_writer (socket_connection_job_t C) /* {{{ */{
 
     if (r > 0) {
       rwm_skip_data (out, r);
+      if (c->flags & C_PROXY_CLIENT) {
+        __atomic_fetch_sub (&CONN_INFO(c->conn)->queued_socket_out_bytes, r, __ATOMIC_RELAXED);
+      }
       if (c->type->data_sent) {
         c->type->data_sent (C, r);
       }
@@ -1249,7 +1266,7 @@ socket_connection_job_t alloc_new_socket_connection (connection_job_t C) /* {{{ 
   s->fd = c->fd;
   s->type = c->type;
   s->conn = job_incref (C);
-  s->flags = C_WANTWR | C_WANTRD | (c->flags & C_CONNECTED);
+  s->flags = C_WANTWR | C_WANTRD | (c->flags & (C_CONNECTED | C_PROXY_CLIENT));
   
   s->our_ip = c->our_ip;
   s->our_port = c->our_port;
@@ -1289,6 +1306,22 @@ socket_connection_job_t alloc_new_socket_connection (connection_job_t C) /* {{{ 
   accepts new connections
   executes alloc_new_connection ()
 */
+// A worker with no usable descriptor must leave pending accepts for its peers.
+// This retry runs only while its own listener is paused under descriptor pressure.
+#define ACCEPT_CAPACITY_RETRY_INTERVAL 0.1
+
+static void pause_listener_at_fd_limit (listening_connection_job_t listener) {
+  struct listening_connection_info *info = LISTEN_CONN_INFO (listener);
+  info->capacity_paused = 1;
+  epoll_remove (info->fd);
+  job_timer_insert (listener, precise_now + ACCEPT_CAPACITY_RETRY_INTERVAL);
+}
+
+static int listener_special_limit_reached (const struct listening_connection_info *info) {
+  return (info->flags & C_SPECIAL) &&
+         __atomic_load_n (&active_special_connections, __ATOMIC_RELAXED) >= max_special_connections;
+}
+
 int net_accept_new_connections (listening_connection_job_t LCJ) /* {{{ */ {
   struct listening_connection_info *LC = LISTEN_CONN_INFO (LCJ);
 
@@ -1297,7 +1330,7 @@ int net_accept_new_connections (listening_connection_job_t LCJ) /* {{{ */ {
   int cfd, acc = 0;
 
   while (Events[LC->fd].state & EVT_IN_EPOLL) {
-    if ((LC->flags & C_SPECIAL) && __atomic_load_n (&active_special_connections, __ATOMIC_RELAXED) >= max_special_connections) {
+    if (listener_special_limit_reached (LC)) {
       epoll_remove (LC->fd);
       break;
     }
@@ -1313,7 +1346,9 @@ int net_accept_new_connections (listening_connection_job_t LCJ) /* {{{ */ {
       if (errno != EAGAIN) {
         MODULE_STAT->accept_calls_failed ++;
       }
-      if (!acc) {
+      if (errno == EMFILE || errno == ENFILE) {
+        pause_listener_at_fd_limit (LCJ);
+      } else if (!acc) {
         vkprintf ((errno == EAGAIN) * 2, "accept(%d) unexpectedly returns %d: %m\n", LC->fd, cfd);
       }
       break;
@@ -1321,7 +1356,13 @@ int net_accept_new_connections (listening_connection_job_t LCJ) /* {{{ */ {
     
     acc ++;
     MODULE_STAT->inbound_connections_accepted ++;
-    
+    if (cfd >= max_connection_fd) {
+      MODULE_STAT->accept_connection_limit_failed ++;
+      close (cfd);
+      pause_listener_at_fd_limit (LCJ);
+      break;
+    }
+
     if (max_accept_rate) {
       cur_accept_rate_remaining += (precise_now - cur_accept_rate_time) * max_accept_rate;
       cur_accept_rate_time = precise_now;
@@ -1358,6 +1399,10 @@ int net_accept_new_connections (listening_connection_job_t LCJ) /* {{{ */ {
       assert (CONN_INFO(C)->io_conn);
       unlock_job (JOB_REF_PASS (C));
     }
+    if (cfd == max_connection_fd - 1) {
+      pause_listener_at_fd_limit (LCJ);
+      break;
+    }
   }
   return 0;
 }
@@ -1369,12 +1414,29 @@ int do_listening_connection_job (job_t job, int op, struct job_thread *JT) /* {{
   if (op == JS_RUN) {
     net_accept_new_connections (LCJ);
     return 0;
-  } else if (op == JS_AUX) {
-    vkprintf (2, "**Invoking epoll_insert(%d,%d)\n", LISTEN_CONN_INFO(LCJ)->fd, EVT_RWX);
-    epoll_insert (LISTEN_CONN_INFO(LCJ)->fd, EVT_RWX);
-    return 0;
   }
-  return JOB_ERROR;
+  struct listening_connection_info *info = LISTEN_CONN_INFO (LCJ);
+  if (op == JS_ALARM) {
+    if (!job_timer_check (LCJ) || !info->capacity_paused) {
+      return 0;
+    }
+    // Probe the lowest free descriptor without taking a client from the shared backlog.
+    int probe = fcntl (info->fd, F_DUPFD_CLOEXEC, 0);
+    if (probe >= 0) {
+      close (probe);
+    }
+    if (probe < 0 || probe >= max_connection_fd) {
+      job_timer_insert (LCJ, precise_now + ACCEPT_CAPACITY_RETRY_INTERVAL);
+      return 0;
+    }
+    info->capacity_paused = 0;
+  } else if (op != JS_AUX) {
+    return JOB_ERROR;
+  }
+  if (!info->capacity_paused && !listener_special_limit_reached (info)) {
+    epoll_insert (info->fd, EVT_RWX);
+  }
+  return 0;
 }
 /* }}} */
 
@@ -1390,11 +1452,12 @@ int init_listening_connection_ext (int fd, conn_type_t *type, void *extra, int m
     max_connection = fd;
   }
   
-  listening_connection_job_t LCJ = create_async_job (do_listening_connection_job, JSC_ALLOW (JC_EPOLL, JS_RUN) | JSC_ALLOW (JC_EPOLL, JS_AUX) | JSC_ALLOW (JC_EPOLL, JS_FINISH), -2, sizeof (struct listening_connection_info), JT_HAVE_TIMER, JOB_REF_NULL);
+  listening_connection_job_t LCJ = create_async_job (do_listening_connection_job, JSC_ALLOW (JC_EPOLL, JS_RUN) | JSC_ALLOW (JC_EPOLL, JS_ALARM) | JSC_ALLOW (JC_EPOLL, JS_AUX) | JSC_ALLOW (JC_EPOLL, JS_FINISH), -2, sizeof (struct listening_connection_info), JT_HAVE_TIMER, JOB_REF_NULL);
   LCJ->j_refcnt = 2;
 
   struct listening_connection_info *LC = LISTEN_CONN_INFO (LCJ);
   memset (LC, 0, sizeof (*LC));
+  job_timer_init (LCJ);
 
   LC->fd = fd;
   LC->type = type;
@@ -1650,11 +1713,11 @@ int check_conn_functions (conn_type_t *type, int listening) /* {{{ */ {
 
 void compute_next_reconnect (conn_target_job_t CT) /* {{{ */{
   struct conn_target_info *S = CONN_TARGET_INFO (CT);
-  if (S->next_reconnect_timeout < S->reconnect_timeout || S->active_outbound_connections) {
+  if (S->next_reconnect_timeout < S->reconnect_timeout || S->ready_outbound_connections) {
     S->next_reconnect_timeout = S->reconnect_timeout;
   }
   S->next_reconnect = precise_now + S->next_reconnect_timeout;
-  if (!S->active_outbound_connections && S->next_reconnect_timeout < MAX_RECONNECT_INTERVAL) {
+  if (!S->ready_outbound_connections && S->next_reconnect_timeout < MAX_RECONNECT_INTERVAL) {
     S->next_reconnect_timeout = S->next_reconnect_timeout * 1.5 + drand48_j () * 0.2;
   }
 }

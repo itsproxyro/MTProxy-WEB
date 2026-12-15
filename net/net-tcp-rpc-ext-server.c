@@ -108,7 +108,6 @@ conn_type_t ct_proxy_pass = {
   .write_packet = tcp_proxy_pass_write_packet,
   .flush = tcp_proxy_pass_flush,
   .alarm = tcp_proxy_pass_alarm,
-  .connected = server_noop,
 };
 
 /*

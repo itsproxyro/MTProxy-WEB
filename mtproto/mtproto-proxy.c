@@ -376,8 +376,7 @@ void remove_ext_connection (struct ext_connection *Ex, int send_notifications) {
 #define MAX_WORKERS	256
 
 struct worker_stats {
-  int cnt;
-  int updated_at;
+  double updated_at;
 
   struct buffers_stat bufs;
   struct connections_stat conn;
@@ -407,7 +406,20 @@ struct worker_stats {
   long long http_queries, http_bad_headers;
 };
 
-struct worker_stats *WStats;
+#define WORKER_STATS_INTERVAL 0.25
+#define WORKER_STATS_MAX_AGE 2.0
+
+union worker_snapshot {
+  struct worker_stats stats;
+  uint64_t words[(sizeof (struct worker_stats) + sizeof (uint64_t) - 1) / sizeof (uint64_t)];
+};
+
+struct worker_stats_slot {
+  unsigned int sequence;
+  uint64_t words[sizeof (union worker_snapshot) / sizeof (uint64_t)];
+};
+
+static struct worker_stats_slot *worker_stats_slots;
 int worker_id, workers, slave_mode;
 static int *worker_pids;
 
@@ -425,7 +437,7 @@ char proxy_tag[16];
 int proxy_tag_set;
 
 static void fetch_local_worker_stats (struct worker_stats *S) {
-  S->updated_at = now;
+  S->updated_at = precise_now;
 #define UPD(x)	S->x = x;
   fetch_tot_dh_rounds_stat (S->tot_dh_rounds);
   fetch_connections_stat (&S->conn);
@@ -450,7 +462,7 @@ static void fetch_local_worker_stats (struct worker_stats *S) {
   UPD (dropped_simple_acks);
   UPD (mtproto_proxy_errors);
   UPD (connections_failed_lru);
-  UPD (connections_failed_flood);
+  S->connections_failed_flood = __atomic_load_n (&connections_failed_flood, __ATOMIC_RELAXED);
   UPD (ext_connections); 
   UPD (ext_connections_created); 
   UPD (http_queries); 
@@ -458,11 +470,13 @@ static void fetch_local_worker_stats (struct worker_stats *S) {
 #undef UPD
 }
 
-static void publish_worker_stats (struct worker_stats *slot, const struct worker_stats *snapshot) {
-  const size_t offset = offsetof (struct worker_stats, updated_at);
-  __atomic_add_fetch (&slot->cnt, 1, __ATOMIC_SEQ_CST);
-  memcpy ((char *) slot + offset, (const char *) snapshot + offset, sizeof (*slot) - offset);
-  __atomic_add_fetch (&slot->cnt, 1, __ATOMIC_SEQ_CST);
+static void publish_worker_stats (struct worker_stats_slot *slot, const union worker_snapshot *snapshot) {
+  unsigned int sequence = __atomic_load_n (&slot->sequence, __ATOMIC_RELAXED) | 1U;
+  __atomic_store_n (&slot->sequence, sequence, __ATOMIC_SEQ_CST);
+  for (size_t i = 0; i < sizeof (slot->words) / sizeof (slot->words[0]); i++) {
+    __atomic_store_n (&slot->words[i], snapshot->words[i], __ATOMIC_RELAXED);
+  }
+  __atomic_store_n (&slot->sequence, sequence + 1U, __ATOMIC_RELEASE);
 }
 
 static inline void add_stats (struct worker_stats *sum, const struct worker_stats *W) {
@@ -549,44 +563,62 @@ static inline void add_stats (struct worker_stats *sum, const struct worker_stat
 }
 
 void update_local_stats (void) {
-  if (!slave_mode) {
+  static double next_update;
+  static unsigned int copy;
+  if (!slave_mode || precise_now < next_update) {
     return;
   }
-  struct worker_stats snapshot = {0};
-  fetch_local_worker_stats (&snapshot);
-  publish_worker_stats (WStats + worker_id * 2, &snapshot);
-  publish_worker_stats (WStats + worker_id * 2 + 1, &snapshot);
+  next_update = precise_now + WORKER_STATS_INTERVAL;
+  union worker_snapshot snapshot = {0};
+  fetch_local_worker_stats (&snapshot.stats);
+  publish_worker_stats (&worker_stats_slots[worker_id * 2 + (copy++ & 1)], &snapshot);
 }
 
-static int read_worker_stats (int worker, int pid, struct worker_stats *snapshot) {
-  // Writers update one copy at a time. Never block the stats listener on a worker.
-  for (int attempt = 0; attempt < 4; attempt++) {
-    const struct worker_stats *slot = &WStats[worker * 2 + (attempt & 1)];
-    int sequence = __atomic_load_n (&slot->cnt, __ATOMIC_ACQUIRE);
-    if (!(sequence & 1)) {
-      memcpy (snapshot, slot, sizeof (*snapshot));
-      __atomic_thread_fence (__ATOMIC_SEQ_CST);
-      if (snapshot->updated_at && sequence == __atomic_load_n (&slot->cnt, __ATOMIC_RELAXED)
-          && pid == __atomic_load_n (&worker_pids[worker], __ATOMIC_ACQUIRE)) {
-        return 1;
-      }
+static int read_worker_stats (int worker, int pid, double sample_time, struct worker_stats *snapshot) {
+  // Use the newest stable copy. A stopped writer cannot prevent the other slots from being read.
+  int found = 0;
+  for (int copy = 0; copy < 2; copy++) {
+    const struct worker_stats_slot *slot = &worker_stats_slots[worker * 2 + copy];
+    unsigned int sequence = __atomic_load_n (&slot->sequence, __ATOMIC_ACQUIRE);
+    if (!sequence || (sequence & 1)) {
+      continue;
+    }
+    union worker_snapshot candidate;
+    for (size_t i = 0; i < sizeof (slot->words) / sizeof (slot->words[0]); i++) {
+      candidate.words[i] = __atomic_load_n (&slot->words[i], __ATOMIC_RELAXED);
+    }
+    __atomic_thread_fence (__ATOMIC_SEQ_CST);
+    if (sequence == __atomic_load_n (&slot->sequence, __ATOMIC_RELAXED) &&
+        candidate.stats.updated_at > 0 && sample_time - candidate.stats.updated_at <= WORKER_STATS_MAX_AGE &&
+        (!found || candidate.stats.updated_at > snapshot->updated_at)) {
+      *snapshot = candidate.stats;
+      found = 1;
     }
   }
-  return 0;
+  return found && pid == __atomic_load_n (&worker_pids[worker], __ATOMIC_ACQUIRE);
 }
 
-static int compute_stats_sum (struct worker_stats *sum, int *pids) {
+struct worker_sample {
+  int pid, sampled, clients, ready;
+};
+
+static int compute_stats_sum (struct worker_stats *sum, struct worker_sample *samples) {
   int sampled = 0;
+  double sample_time = workers ? get_utime (CLOCK_MONOTONIC) : 0;
   memset (sum, 0, sizeof (*sum));
   for (int i = 0; i < workers; i++) {
     int pid = __atomic_load_n (&worker_pids[i], __ATOMIC_ACQUIRE);
-    if (pids) {
-      pids[i] = pid;
-    }
-    struct worker_stats snapshot;
-    if (pid && read_worker_stats (i, pid, &snapshot)) {
+    struct worker_sample sample = {.pid = pid};
+    struct worker_stats snapshot = {0};
+    if (pid && read_worker_stats (i, pid, sample_time, &snapshot)) {
       add_stats (sum, &snapshot);
+      sample.sampled = 1;
+      sample.clients = snapshot.conn.active_client_connections;
+      sample.ready = snapshot.conn.ready_outbound_connections;
       sampled++;
+    }
+    if (samples) {
+      samples[i] = sample;
     }
   }
   return sampled;
@@ -607,8 +639,8 @@ void mtfront_prepare_stats (stats_buffer_t *sb) {
   int allocated_aes_crypto, allocated_aes_crypto_temp;
   int uptime = now - start_time;
   struct worker_stats sum;
-  int pids[MAX_WORKERS];
-  int sampled = compute_stats_sum (&sum, pids);
+  struct worker_sample samples[MAX_WORKERS];
+  int sampled = compute_stats_sum (&sum, samples);
   if (!workers) {
     fetch_connections_stat (&local_conn);
   }
@@ -622,11 +654,16 @@ void mtfront_prepare_stats (stats_buffer_t *sb) {
   if (workers) {
     int running = 0;
     for (int i = 0; i < workers; i++) {
-      running += pids[i] != 0;
-      sb_printf (sb, "worker_%d_pid\t%d\n", i, pids[i]);
+      const struct worker_sample *sample = &samples[i];
+      running += sample->pid != 0;
+      sb_printf (sb, "worker_%d_pid\t%d\nworker_%d_sampled\t%d\n", i, sample->pid, i, sample->sampled);
+      if (sample->sampled) {
+        sb_printf (sb, "worker_%d_active_client_connections\t%d\nworker_%d_ready_outbound_connections\t%d\n",
+                   i, sample->clients, i, sample->ready);
+      }
     }
-    sb_printf (sb, "workers_running\t%d\nworkers_sampled\t%d\nsupervisor_pid\t%d\n",
-               running, sampled, (int) getppid ());
+    sb_printf (sb, "workers_running\t%d\nworkers_sampled\t%d\nworkers_stats_partial\t%d\nsupervisor_pid\t%d\n",
+               running, sampled, sampled < workers, (int) getppid ());
   }
 
 #define S(x)	((x)+(sum.x))
@@ -750,7 +787,7 @@ void mtfront_prepare_stats (stats_buffer_t *sb) {
 	     SW(bufs.max_allocated_buffer_chunks),
 	     S(mtproto_proxy_errors),
 	     S(connections_failed_lru),
-	     S(connections_failed_flood),
+	     __atomic_load_n (&connections_failed_flood, __ATOMIC_RELAXED) + sum.connections_failed_flood,
 	     S(http_connections),
 	     S(pending_http_queries),
 	     S(http_queries),
@@ -839,6 +876,11 @@ void push_rpc_confirmation (JOB_REF_ARG (C), int confirm) {
 
   if ((lrand48_j() & 1) || !(TCP_RPC_DATA(C)->flags & RPC_F_PAD)) {
     struct raw_message *msg = malloc (sizeof (struct raw_message));
+    if (!msg) {
+      fail_connection_no_buffers (C);
+      job_decref (JOB_REF_PASS (C));
+      return;
+    }
     if (rwm_create (msg, "\xdd", 1) != 1 || rwm_push_data (msg, &confirm, 4) != 4) {
       rwm_free (msg);
       free (msg);
@@ -1708,30 +1750,46 @@ int http_send_message (JOB_REF_ARG (C), struct tl_in_state *tlio_in, int flags) 
   return 1;
 }
 
+static int fail_if_connection_buffers_full (connection_job_t conn, long long bytes) {
+  if (bytes <= MAX_CONNECTION_BUFFER_SPACE) {
+    return 0;
+  }
+  vkprintf (2, "closing connection %d with %lld queued bytes (%d max)\n",
+            CONN_INFO(conn)->fd, bytes, MAX_CONNECTION_BUFFER_SPACE);
+  fail_connection (conn, -429);
+  __atomic_fetch_add (&connections_failed_flood, 1, __ATOMIC_RELAXED);
+  return -1;
+}
+
 int client_send_message (JOB_REF_ARG(C), long long in_conn_id, struct tl_in_state *tlio_in, int flags) {
-  if (check_conn_buffers (C) < 0) {
+  if (in_conn_id) {
+    assert (0);
     job_decref (JOB_REF_PASS (C));
     return -1;
   }
-  if (in_conn_id) {
-    assert (0);
-    return 1;
+  struct connection_info *c = CONN_INFO (C);
+  int conn_flags = __atomic_load_n (&c->flags, __ATOMIC_RELAXED);
+  if (conn_flags & C_ERROR) {
+    job_decref (JOB_REF_PASS (C));
+    return -1;
   }
-
-  if (CONN_INFO(C)->type == &ct_http_server_mtfront) {
+  if (c->type == &ct_http_server_mtfront) {
     return http_send_message (JOB_REF_PASS(C), tlio_in, flags);
   }
-  TLS_START (JOB_REF_CREATE_PASS (C)) {
+  // Read counts published by the connection and socket jobs. The shared upstream must keep
+  // serving other clients when one native client cannot drain its output.
+  long long buffered = __atomic_load_n (&c->buffered_cpu_bytes, __ATOMIC_RELAXED);
+  if (!(conn_flags & C_IS_TLS)) {
+    buffered += __atomic_load_n (&c->queued_socket_out_bytes, __ATOMIC_RELAXED) + TL_IN_REMAINING;
+  }
+  if (fail_if_connection_buffers_full (C, buffered) < 0) {
+    job_decref (JOB_REF_PASS (C));
+    return -1;
+  }
+  TLS_START (JOB_REF_PASS (C)) {
     assert (tl_copy_through (tlio_in, tlio_out, TL_IN_REMAINING, 1) >= 0);
   } TLS_END;
-
-  if (check_conn_buffers (C) < 0) { 
-    job_decref (JOB_REF_PASS (C));
-    return -1; 
-  } else {
-    job_decref (JOB_REF_PASS (C));
-    return 1; 
-  }
+  return 1;
 }
 
 /* ------------- process normal (encrypted) packet ----------------- */
@@ -1750,9 +1808,12 @@ conn_target_job_t choose_proxy_target (int target_dc) {
     conn_target_job_t S = MFC->cluster_targets[lrand48() % MFC->targets_num];
     connection_job_t C = 0;
     rpc_target_choose_random_connections (S, 0, 1, &C);
-    if (C && TCP_RPC_DATA(C)->extra_int == get_conn_tag (C)) {
+    if (C) {
+      int ready = TCP_RPC_DATA(C)->extra_int == get_conn_tag (C);
       job_decref (JOB_REF_PASS (C));
-      return S;
+      if (ready) {
+        return S;
+      }
     }
   }
   return 0;
@@ -1860,6 +1921,7 @@ int forward_tcp_query (struct tl_in_state *tlio_in, connection_job_t c, conn_tar
     }
     if (flags & RPC_F_DROPPED) {
       // there was at least one dropped inbound packet on this connection, have to close it now instead of forwarding next queries
+      job_decref (JOB_REF_PASS (d));
       fail_connection (c, -35);
       return 0;
     }
@@ -2010,23 +2072,25 @@ void check_all_conn_buffers (void) {
   fetch_buffers_stat (&bufs);
   long long max_buffer_memory = bufs.max_buffer_chunks * (long long) MSG_BUFFERS_CHUNK_SIZE;
   long long to_free = bufs.total_used_buffers_size - max_buffer_memory * 3/4;
-  while (to_free > 0 && ConnLRU.lru_next != &ConnLRU) {
-    struct ext_connection *Ext = ConnLRU.lru_next;
-    vkprintf (2, "check_all_conn_buffers(): closing connection %d because of %lld total used buffer vytes (%lld max, %lld bytes to free)\n", Ext->in_fd, bufs.total_used_buffers_size, max_buffer_memory, to_free);
-    connection_job_t d = connection_get_by_fd_generation (Ext->in_fd, Ext->in_gen);
-    if (d) {
-      int tot_used_bytes = CONN_INFO(d)->in.total_bytes + CONN_INFO(d)->in_u.total_bytes + CONN_INFO(d)->out.total_bytes + CONN_INFO(d)->out_p.total_bytes;
-      // the connection's queued output is encrypted and moved to its socket connection's out; count it
-      // too, otherwise the estimate reads ~0 and the loop empties the whole eviction list. The value is
-      // published by the connection's own writer job; we must not dereference the socket here, because
-      // holding d does not keep its socket connection alive.
-      tot_used_bytes += __atomic_load_n (&CONN_INFO(d)->queued_socket_out_bytes, __ATOMIC_RELAXED);
-      to_free -= tot_used_bytes * 2;
-      fail_connection (d, -500);
-      job_decref (JOB_REF_PASS (d));
+  for (struct ext_connection *ext = ConnLRU.lru_next, *next;
+       to_free > 0 && ext != &ConnLRU; ext = next) {
+    next = ext->lru_next;
+    connection_job_t conn = connection_get_by_fd_generation (ext->in_fd, ext->in_gen);
+    if (!conn) {
+      lru_delete_ext_conn (ext);
+      continue;
     }
-    lru_delete_ext_conn (Ext);
-    ++connections_failed_lru;
+    struct connection_info *c = CONN_INFO (conn);
+    long long buffered = __atomic_load_n (&c->buffered_cpu_bytes, __ATOMIC_RELAXED) +
+                         __atomic_load_n (&c->queued_socket_out_bytes, __ATOMIC_RELAXED);
+    if (buffered > 0 && !(__atomic_load_n (&c->flags, __ATOMIC_RELAXED) & C_ERROR)) {
+      vkprintf (2, "reclaiming %lld buffer bytes from connection %d\n", buffered, ext->in_fd);
+      to_free -= buffered * 2;
+      fail_connection (conn, -500);
+      lru_delete_ext_conn (ext);
+      ++connections_failed_lru;
+    }
+    job_decref (JOB_REF_PASS (conn));
   }
 }
 
@@ -2065,26 +2129,10 @@ static void schedule_buffers_reclaim (void) {
 }
 
 int check_conn_buffers (connection_job_t c) {
-  int tot_used_bytes = CONN_INFO(c)->in.total_bytes + CONN_INFO(c)->in_u.total_bytes + CONN_INFO(c)->out.total_bytes + CONN_INFO(c)->out_p.total_bytes;
-  if (tot_used_bytes > MAX_CONNECTION_BUFFER_SPACE) {
-    vkprintf (2, "check_conn_buffers(): closing connection %d because of %d buffer bytes used (%d max)\n", CONN_INFO(c)->fd, tot_used_bytes, MAX_CONNECTION_BUFFER_SPACE);
-    fail_connection (c, -429);
-    ++connections_failed_flood;
-    return -1;
-  }
-  return 0;
-}
-
-// invoked in NET-CPU context!
-int mtfront_data_received (connection_job_t c, int bytes_received) {
-  // check_conn_buffers (c);
-  return 0;
-}
-
-// invoked in NET-CPU context!
-int mtfront_data_sent (connection_job_t c, int bytes_sent) {
-  // lru_insert_conn (c);
-  return 0;
+  const struct connection_info *info = CONN_INFO(c);
+  long long bytes = (long long) info->in.total_bytes + info->in_u.total_bytes +
+                    info->out.total_bytes + info->out_p.total_bytes;
+  return fail_if_connection_buffers_full (c, bytes);
 }
 
 void init_ct_server_mtfront (void) {
@@ -2094,12 +2142,6 @@ void init_ct_server_mtfront (void) {
   memcpy (&ct_tcp_rpc_ext_server_mtfront, &ct_tcp_rpc_ext_server, sizeof (conn_type_t));
   memcpy (&ct_tcp_rpc_server_mtfront, &ct_tcp_rpc_server, sizeof (conn_type_t));
   memcpy (&ct_tcp_rpc_client_mtfront, &ct_tcp_rpc_client, sizeof (conn_type_t));
-  ct_http_server_mtfront.data_received = &mtfront_data_received;
-  ct_tcp_rpc_ext_server_mtfront.data_received = &mtfront_data_received;
-  ct_tcp_rpc_server_mtfront.data_received = &mtfront_data_received;
-  ct_http_server_mtfront.data_sent = &mtfront_data_sent;
-  ct_tcp_rpc_ext_server_mtfront.data_sent = &mtfront_data_sent;
-  ct_tcp_rpc_server_mtfront.data_sent = &mtfront_data_sent;
 }
 
 /*
@@ -2398,14 +2440,11 @@ struct supervised_child {
 
 static void clear_worker_stats (int worker) {
   __atomic_store_n (&worker_pids[worker], 0, __ATOMIC_RELEASE);
-  for (int i = 0; i < 2; i++) {
-    struct worker_stats *slot = &WStats[worker * 2 + i];
-    // A worker can die during an update. Keep the sequence advancing across generations.
-    int sequence = __atomic_load_n (&slot->cnt, __ATOMIC_RELAXED) | 1;
-    __atomic_store_n (&slot->cnt, sequence, __ATOMIC_SEQ_CST);
-    memset ((char *) slot + offsetof (struct worker_stats, updated_at), 0,
-            sizeof (*slot) - offsetof (struct worker_stats, updated_at));
-    __atomic_store_n (&slot->cnt, sequence + 1, __ATOMIC_RELEASE);
+  const union worker_snapshot empty = {0};
+  for (int copy = 0; copy < 2; copy++) {
+    struct worker_stats_slot *slot = &worker_stats_slots[worker * 2 + copy];
+    // The writer has been reaped. Make an interrupted sequence even before publishing an empty sample.
+    publish_worker_stats (slot, &empty);
   }
 }
 
@@ -2496,13 +2535,13 @@ static void mtfront_supervise (void) {
   if (daemonize) {
     reopen_logs_ext (0);
   }
-  WStats = mmap (NULL, 2 * workers * sizeof (*WStats) + workers * sizeof (*worker_pids),
-                PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-  if (WStats == MAP_FAILED) {
+  worker_stats_slots = mmap (NULL, 2 * workers * sizeof (*worker_stats_slots) + workers * sizeof (*worker_pids),
+                             PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  if (worker_stats_slots == MAP_FAILED) {
     kprintf ("cannot allocate shared worker statistics: %m\n");
     exit (1);
   }
-  worker_pids = (int *) (WStats + 2 * workers);
+  worker_pids = (int *) (worker_stats_slots + 2 * workers);
 
   // The supervisor stays single-threaded and retains the listening sockets. Its children
   // finish engine startup independently, so a replacement never inherits a running job system.
@@ -2512,7 +2551,9 @@ static void mtfront_supervise (void) {
   sigaddset (&signals, SIGTERM);
   sigaddset (&signals, SIGCHLD);
   sigaddset (&signals, SIGUSR1);
-  if (sigprocmask (SIG_BLOCK, &signals, &previous_mask) < 0) {
+  // An inherited SIG_IGN disposition would let the kernel discard child exit status.
+  const struct sigaction child_action = {.sa_handler = SIG_DFL};
+  if (sigaction (SIGCHLD, &child_action, NULL) < 0 || sigprocmask (SIG_BLOCK, &signals, &previous_mask) < 0) {
     kprintf ("cannot block supervisor signals: %m\n");
     exit (1);
   }
@@ -2520,15 +2561,9 @@ static void mtfront_supervise (void) {
   pid_t supervisor = getpid ();
   int result = EXIT_SUCCESS;
   vkprintf (0, "supervising %d workers\n", workers);
+  int sig = 0;
   while (1) {
-    const struct timespec timeout = {.tv_nsec = 100000000};
-    int sig = sigtimedwait (&signals, NULL, &timeout);
     if (sig == SIGTERM || sig == SIGINT) {
-      break;
-    }
-    if (sig < 0 && errno != EAGAIN && errno != EINTR) {
-      kprintf ("cannot wait for supervisor signals: %m\n");
-      result = EXIT_FAILURE;
       break;
     }
     if (sig == SIGUSR1) {
@@ -2539,15 +2574,22 @@ static void mtfront_supervise (void) {
       struct supervised_child *child = &children[i];
       if (child->pid) {
         int status = 0;
-        pid_t reaped = waitpid (child->pid, &status, WNOHANG);
-        if (reaped == 0 || (reaped < 0 && errno == EINTR)) {
+        pid_t reaped;
+        do {
+          reaped = waitpid (child->pid, &status, WNOHANG);
+        } while (reaped < 0 && errno == EINTR);
+        if (reaped == 0) {
           if (sig == SIGUSR1) {
             kill (child->pid, SIGUSR1);
           }
           continue;
         }
-        kprintf ("%s slot %d PID %d stopped (wait status %#x)\n",
-                 i < workers ? "Worker" : "Statistics", i, child->pid, status);
+        if (reaped < 0) {
+          kprintf ("cannot reap child in slot %d (PID %d): %m\n", i, child->pid);
+        } else {
+          kprintf ("%s slot %d PID %d stopped (wait status %#x)\n",
+                   i < workers ? "Worker" : "Statistics", i, child->pid, status);
+        }
         child->pid = 0;
         if (i < workers) {
           clear_worker_stats (i);
@@ -2572,13 +2614,37 @@ static void mtfront_supervise (void) {
         }
       }
     }
+
+    double next_retry = 0;
+    for (int i = 0; i <= workers; i++) {
+      if (!children[i].pid && (!next_retry || children[i].retry_at < next_retry)) {
+        next_retry = children[i].retry_at;
+      }
+    }
+    struct timespec timeout, *deadline = NULL;
+    if (next_retry) {
+      double delay = next_retry - get_utime_monotonic ();
+      if (delay < 0) {
+        delay = 0;
+      }
+      timeout.tv_sec = (time_t) delay;
+      timeout.tv_nsec = (long) ((delay - timeout.tv_sec) * 1e9);
+      deadline = &timeout;
+    }
+    sig = sigtimedwait (&signals, NULL, deadline);
+    if (sig < 0 && errno != EAGAIN && errno != EINTR) {
+      kprintf ("cannot wait for supervisor signals: %m\n");
+      result = EXIT_FAILURE;
+      break;
+    }
   }
   stop_children (children, workers + 1);
   exit (result);
 }
 
 void mtfront_pre_start (void) {
-  int res = do_reload_config (0x17);
+  // The stats child has no client listeners and does not forward data.
+  int res = do_reload_config (workers ? 0x16 | MTPROXY_CONFIG_STATS_ONLY : 0x17);
 
   if (res < 0) {
     fprintf (stderr, "config check failed! (code %d)\n", res);

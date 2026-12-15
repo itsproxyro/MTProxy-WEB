@@ -47,7 +47,7 @@ struct mf_config {
   int min_connections, max_connections;
   double timeout;
   int config_bytes, config_loaded_at;
-  char *config_md5_hex;
+  char config_md5_hex[33];
   struct mf_group_stats auth_stats;
   int have_proxy;
   struct mf_cluster *default_cluster;
@@ -63,6 +63,8 @@ extern struct conn_target_info default_cfg_ct;
 extern int default_cfg_min_connections, default_cfg_max_connections;
 
 // (re)load configuration file
+
+#define MTPROXY_CONFIG_STATS_ONLY 64
 
 int do_reload_config (int create_conn);
 

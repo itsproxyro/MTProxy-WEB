@@ -393,7 +393,11 @@ int do_reload_config (int flags) {
     return 0;
   }
 
-  res = parse_config (NextConf, flags | 1, -1);
+  if (!(flags & MTPROXY_CONFIG_STATS_ONLY)) {
+    res = parse_config (NextConf, flags | 1, -1);
+  } else {
+    NextConf->auth_stats.tot_clusters = NextConf->auth_clusters;
+  }
 
   if (res < 0) {
     clear_config (NextConf, 0);
@@ -413,7 +417,6 @@ int do_reload_config (int flags) {
 
   CurConf->config_loaded_at = now ? now : time (0);
   CurConf->config_bytes = config_bytes;
-  CurConf->config_md5_hex = malloc (33);
   md5_hex_config (CurConf->config_md5_hex);
   CurConf->config_md5_hex[32] = 0;
 

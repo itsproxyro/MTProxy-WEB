@@ -343,7 +343,7 @@ void update_all_thread_stats (void) {
   int i;
   pid_t pid = getpid ();
   for (i = 1; i <= max_job_thread_id; i++) {
-    update_thread_stat (pid, JobThreads[i].thread_system_id, i); 
+    update_thread_stat (pid, __atomic_load_n (&JobThreads[i].thread_system_id, __ATOMIC_RELAXED), i);
   }
 }
 
@@ -353,8 +353,6 @@ void wakeup_main_thread (void) {}
 #define JOB_THREAD_STACK_SIZE        (4 << 20)
 
 #define JTS_CREATED 1
-#define JTS_RUNNING 2
-#define JTS_PERFORMING 4
 
 struct job_class JobClasses[JC_MAX + 1];
 
@@ -660,14 +658,10 @@ int unlock_job (JOB_REF_ARG (job)) {
       __sync_fetch_and_and (&job->j_flags, ~JFS_SET (signo));
       JT->jobs_running[req_class] ++;
       JT->current_job = job;
-      JT->status |= JTS_PERFORMING;
       vkprintf (JOBS_DEBUG, "BEGIN JOB %p, type %p, flags %08x, status %08x, sigclass %08x (signal %d of class %d), refcnt %d\n", job, job->j_execute, job->j_flags, job->j_status, job->j_sigclass, signo, req_class, job->j_refcnt);
       int custom = job->j_custom_bytes;
       int res = job->j_execute (job, signo, JT);
       JT->current_job = current_job;
-      if (!current_job) {
-        JT->status &= ~JTS_PERFORMING;
-      }
       JT->jobs_running[req_class] --;
       if (res == JOB_DESTROYED) {
         MODULE_STAT->jobs_allocated_memory -= sizeof (struct async_job) + custom;
@@ -889,7 +883,7 @@ void *job_thread_ex (void *arg, void (*work_one)(void *, int)) {
   assert (!(JT->thread_class & ~JC_MASK));
 
   get_this_thread_id ();
-  JT->thread_system_id = syscall (SYS_gettid);
+  __atomic_store_n (&JT->thread_system_id, syscall (SYS_gettid), __ATOMIC_RELAXED);
 
   set_job_interrupt_signal_handler ();
 
@@ -899,7 +893,6 @@ void *job_thread_ex (void *arg, void (*work_one)(void *, int)) {
     cb = cb->next;
   }
 
-  JT->status |= JTS_RUNNING;
 
   int thread_class = JT->thread_class;
   struct mp_queue *Q = JT->job_queue;
@@ -1035,7 +1028,6 @@ int run_pending_main_jobs (void) {
   }
   struct job_thread *JT = this_job_thread;
   assert (JT && JT->thread_class == JC_MAIN);
-  JT->status |= JTS_RUNNING;
 
   int cnt = 0;
   while (1) {
@@ -1048,7 +1040,6 @@ int run_pending_main_jobs (void) {
     cnt++;
   }
 
-  JT->status &= ~JTS_RUNNING;
   return cnt;
 }
 

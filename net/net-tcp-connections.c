@@ -99,41 +99,31 @@ int cpu_tcp_server_writer (connection_job_t C) /* {{{ */ {
     return 0;
   }
 
-  struct raw_message *raw = malloc (sizeof (*raw));
-
+  struct raw_message *out = &c->out;
   if (c->type->crypto_encrypt_output && c->crypto) {
     if (c->type->crypto_encrypt_output (C) < 0) {
-      // the output couldn't be encrypted and the connection was failed, don't send partially encrypted data
-      free (raw);
       return 0;
     }
-    *raw = c->out_p;
-    rwm_init (&c->out_p, 0);
-  } else {
-    *raw = c->out;
-    rwm_init (&c->out, 0);
+    out = &c->out_p;
   }
- 
-  // socket-side bytes already queued, plus the batch we are about to hand off (the socket has not
-  // merged it into its out yet), so a connection's most recent burst is not missed
-  int queued_socket_out = c->io_conn ? SOCKET_CONN_INFO(c->io_conn)->out.total_bytes : 0;
-  if (raw->total_bytes && c->io_conn) {        
-    queued_socket_out += raw->total_bytes;
-    mpq_push_w (SOCKET_CONN_INFO(c->io_conn)->out_packet_queue, raw, 0);
+
+  if (out->total_bytes && c->io_conn) {
+    struct raw_message *raw = malloc (sizeof (*raw));
+    if (!raw) {
+      fail_connection_no_buffers (C);
+      return 0;
+    }
+    rwm_move (raw, out);
+    rwm_init (out, 0);
+    queue_socket_output (c->io_conn, raw);
     if (stop) {
       __sync_fetch_and_or (&SOCKET_CONN_INFO(c->io_conn)->flags, C_STOPWRITE);
     }
     job_signal (JOB_REF_CREATE_PASS (c->io_conn), JS_RUN);
   } else {
-    rwm_free (raw);
-    free (raw);
+    rwm_free (out);
+    rwm_init (out, 0);
   }
-
-  // publish the socket-side queued byte count for check_all_conn_buffers(), from the connection's own
-  // job where c->io_conn is guaranteed alive (its reference is only passed away by this connection's
-  // own close). The reclaimer must not dereference the socket itself: holding the connection does not
-  // keep its socket connection alive.
-  __atomic_store_n (&c->queued_socket_out_bytes, queued_socket_out, __ATOMIC_RELAXED);
 
   return 0;
 }

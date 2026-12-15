@@ -223,7 +223,7 @@ struct job_thread {
   int id;
   int thread_class; 
   int job_class_mask;  // job classes allowed to run in this thread
-  int status;  // 0 = absent; +1 = created, +2 = running/waiting, +4 = performing job
+  int status;  // Slot ownership, set by the main thread when creating a job thread.
   long long jobs_performed;
   struct mp_queue *job_queue;
   struct async_job *current_job;  // job currently performed or 0 (for DEBUG only)

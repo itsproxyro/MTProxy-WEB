@@ -154,7 +154,8 @@ For the full list, run `./objs/bin/mtproto-proxy --help` from the checkout root.
 - `-C` caps accepted client TCP connections across the `-H` listeners of each worker. Leave room below the effective `-c` ceiling for upstream connections, statistics and internal descriptors. The compiled per-process ceiling is 65,536 descriptors, subject to `RLIMIT_NOFILE`.
 - `--msg-buffers-size` sets the message-buffer pool budget per process. Worker counts multiply that budget. Kernel socket buffers and other allocations are tracked separately.
 - With `-M`, the supervisor starts a replacement if a worker exits. The failed worker's connections close and other workers continue serving. Repeated failures extend the retry delay from one second to at most 32 seconds.
-- `/stats` reports `supervisor_pid`, `workers_running`, the worker PIDs and `workers_sampled`. The connection counters aggregate sampled workers. `active_client_connections` counts accepted `-H` sockets, excluding the loopback stats listener.
+- When a worker fills its descriptor table, its listener pauses accepting until there is room again. Workers with available descriptors continue to accept from the shared backlog.
+- `/stats` reports the supervisor PID, worker PIDs, sampling status and client counts for the sampled workers. `workers_stats_partial` is `1` when a worker is restarting or its sample is stale. `active_client_connections` counts accepted `-H` sockets. The inbound count and upstream counts are reported separately.
 
 </details>
 
@@ -175,7 +176,7 @@ For an update, download both files to a staging directory and point the check at
 
 On a native-only checkout, build the dashboard with `make -C webproxy/relay stats` and deploy it with `sudo bash webproxy/stats.sh`. The script updates the dashboard binary, page and service when their source files change. It keeps the private URL, configuration and SQLite history. The dashboard uses port `8080` by default.
 
-The headline shows unique native client IPs with two-way TCP traffic. A shared public IP may represent several clients. TCP connections are shown under capacity details and in hourly history.
+The headline shows unique native client IPs with two-way TCP traffic. A shared public IP may represent several clients. TCP connections are shown under capacity details and in hourly history. Automatic discovery can read statistics on IPv4 and IPv6 loopback. During worker recovery, the dashboard shows the connection totals from the sampled workers and flags the sample as incomplete. Hourly history records complete samples.
 
 For HTTPS and WEB statistics, see the [WEB dashboard guide](webproxy/README.md#dashboard).
 

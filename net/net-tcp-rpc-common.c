@@ -47,6 +47,13 @@ void tcp_rpc_conn_send_init (connection_job_t C, struct raw_message *raw, int fl
   Q[0] = raw->total_bytes + 12;
   Q[1] = TCP_RPC_DATA(C)->out_packet_num ++;
   struct raw_message *r = malloc (sizeof (*r));
+  if (!r) {
+    if (!(flags & 1)) {
+      rwm_free (raw);
+    }
+    fail_connection_no_buffers (C);
+    return;
+  }
   if (flags & 1) {
     rwm_clone (r, raw);
   } else {
@@ -69,8 +76,11 @@ void tcp_rpc_conn_send_init (connection_job_t C, struct raw_message *raw, int fl
   socket_connection_job_t S = c->io_conn;
 
   if (S) {
-    mpq_push_w (SOCKET_CONN_INFO (S)->out_packet_queue, r, 0);
+    queue_socket_output (S, r);
     job_signal (JOB_REF_CREATE_PASS (S), JS_RUN);
+  } else {
+    rwm_free (r);
+    free (r);
   }
 }
 
@@ -82,6 +92,14 @@ void tcp_rpc_conn_send_im (JOB_REF_ARG (C), struct raw_message *raw, int flags) 
   Q[0] = raw->total_bytes + 12;
   Q[1] = TCP_RPC_DATA(C)->out_packet_num ++;
   struct raw_message *r = malloc (sizeof (*r));
+  if (!r) {
+    if (!(flags & 1)) {
+      rwm_free (raw);
+    }
+    fail_connection_no_buffers (C);
+    job_decref (JOB_REF_PASS (C));
+    return;
+  }
   if (flags & 1) {
     rwm_clone (r, raw);
   } else {
@@ -121,6 +139,14 @@ void tcp_rpc_conn_send (JOB_REF_ARG (C), struct raw_message *raw, int flags) {
     assert (!(flags & 1));
   } else {
     r = malloc (sizeof (*r));
+    if (!r) {
+      if (!(flags & 1)) {
+        rwm_free (raw);
+      }
+      fail_connection_no_buffers (C);
+      job_decref (JOB_REF_PASS (C));
+      return;
+    }
     if (flags & 1) {
       rwm_clone (r, raw);
     } else {

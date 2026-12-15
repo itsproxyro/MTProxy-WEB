@@ -229,7 +229,8 @@ struct connection_info {
   int error;
   int unread_res_bytes;
   int skip_bytes;
-  int queued_socket_out_bytes; // bytes queued on this connection's socket out, published by its own writer job and read by check_all_conn_buffers() without touching the socket
+  long long queued_socket_out_bytes; // Atomic count of native client bytes handed to the socket job and not yet written.
+  long long buffered_cpu_bytes; // Published by the connection job for the engine's buffer reclaimer.
   int pending_queries;
   int queries_ok;
   char custom_data[CONN_CUSTOM_DATA_BYTES];
@@ -293,6 +294,7 @@ struct listening_connection_info {
   event_t *ev;
   void *extra;
   int window_clamp;
+  int capacity_paused;
 };
 
 struct connections_stat {
@@ -387,6 +389,7 @@ int cpu_free_connection_buffers (connection_job_t C);
 int cpu_server_close_connection (connection_job_t C, int who);
 
 
+void queue_socket_output (socket_connection_job_t S, struct raw_message *raw);
 int net_server_socket_reader (connection_job_t C);
 int net_server_socket_writer (connection_job_t C);
 int net_server_socket_read_write (connection_job_t C);
