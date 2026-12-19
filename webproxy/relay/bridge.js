@@ -62,6 +62,8 @@
   function stopLane(lane) {
     if (lane.done) return;
     lane.done = true;
+    clearTimeout(lane.next);
+    clearTimeout(lane.handshake);
     lane.abort?.abort();
     lane.socket?.close();
     queuedBytes -= lane.bytes;
@@ -101,11 +103,13 @@
       try {
         const response = await fetch(relayBase + "api/v1/" + endpoint,
           options(method, credential, body, headers, current.signal));
-        if (response.status !== 503) {
+        // Retry only replayable HTTP operations, never an established WebSocket.
+        if (![502, 503, 504, 520, 522, 524].includes(response.status)) {
           const data = await response.arrayBuffer();
           if (data.byteLength > MAX_BATCH) throw Error("Oversized response");
           return {response, data};
         }
+        response.body?.cancel().catch(() => {});
         const retryAfter = response.headers.get("Retry-After");
         if (retryAfter && /^\d+$/.test(retryAfter)) wait = Math.max(100, Math.min(30000, 1000 * Number(retryAfter)));
       } catch (error) {
@@ -115,6 +119,7 @@
         transport.signal.removeEventListener("abort", cancel);
         laneAbort?.removeEventListener("abort", cancel);
       }
+      wait += Math.floor(Math.random() * Math.min(500, wait / 2));
       if (Date.now() + wait >= deadline) break;
       report("reconnecting");
       await new Promise(resolve => setTimeout(resolve, wait));
@@ -221,6 +226,14 @@
     port.postMessage(frame, [frame]);
   }
 
+  function socketFailed(lane) {
+    if (closed || lane.done) return;
+    if (!LANES || !lane.id) return finish(true);
+    // A failed media lane must not disconnect unrelated API or download lanes.
+    if (!lane.localClose && !lane.remoteClose) localClose(lane.id);
+    stopLane(lane);
+  }
+
   function socketLane(lane) {
     if (lane.socket) return lane.connection;
     const url = relayBase.replace(/^https:/, "wss:") + "api/v1/ws";
@@ -228,12 +241,13 @@
     const socket = lane.socket = new WebSocket(url, protocol);
     socket.binaryType = "arraybuffer";
     lane.connection = new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => {
+      const timeout = lane.handshake = setTimeout(() => {
         reject(Error("WebSocket handshake timeout"));
-        if (!closed && !lane.done) finish(true);
+        socketFailed(lane);
       }, 12000);
       socket.addEventListener("open", () => {
         clearTimeout(timeout);
+        if (closed || lane.done) {socket.close(); return;}
         lane.connected = true;
         resolve();
         flushSocket(lane);
@@ -242,19 +256,13 @@
         try {
           if (!closed && !lane.done) deliver(event.data, lane);
         } catch (error) {
-          finish(true);
+          socketFailed(lane);
         }
       });
       socket.addEventListener("close", () => {
         clearTimeout(timeout);
         if (!lane.connected) reject(Error("WebSocket handshake failed"));
-        if (closed || lane.done) return;
-        if (!LANES || !lane.connected) {
-          finish(true);
-        } else {
-          if (!lane.localClose && !lane.remoteClose) localClose(lane.id);
-          stopLane(lane);
-        }
+        socketFailed(lane);
       }, {once: true});
     });
     return lane.connection;
@@ -272,7 +280,7 @@
         lane.next = setTimeout(() => {lane.next = null; flushSocket(lane);}, 25);
       }
     } catch (error) {
-      finish(true);
+      socketFailed(lane);
     }
   }
 
@@ -285,6 +293,7 @@
   function queueCarrier(frame) {
     const id = LANES ? frame.id : 0;
     if (id && closedIDs.has(id)) return;
+    if (SOCKETS && LANES && !id) return; // No lane-zero WebSocket in v1.
     const lane = ensureLane(id);
     if (id && !lane.socket && !lane.sending && !lane.polling && !lane.queue.length && frame.type !== OPEN) {
       if (!lane.connected && lane.sequence === 1n) stopLane(lane);
@@ -293,13 +302,19 @@
     if (frame.type === CLOSE && id) lane.localClose = true;
     if (frame.bytes.byteLength + queuedTotal() > MAX_BUFFERED || queuedItems >= 16384 ||
         (id && (lane.bytes + frame.bytes.byteLength + (lane.socket?.bufferedAmount || 0) > 8 * 1024 * 1024 ||
-        lane.queue.length >= 1024))) throw Error("Carrier queue full");
+        lane.queue.length >= 1024))) {
+      if (SOCKETS && id) return socketFailed(lane);
+      throw Error("Carrier queue full");
+    }
     lane.queue.push(frame.bytes);
     lane.bytes += frame.bytes.byteLength;
     queuedBytes += frame.bytes.byteLength;
     ++queuedItems;
     if (!SOCKETS) postLane(lane);
-    else if (!lane.socket) socketLane(lane).catch(() => finish(true));
+    else if (!lane.socket) {
+      try {socketLane(lane).catch(() => socketFailed(lane));}
+      catch (error) {socketFailed(lane);}
+    }
     else flushSocket(lane);
   }
 
@@ -311,6 +326,9 @@
         throw Error("Session rejected");
       token = response.headers.get("X-Session-Token");
       if (!/^[A-Za-z0-9_-]{43}$/.test(token || "")) throw Error("Invalid session token");
+      const welcome = new DataView(data);
+      if (data.byteLength !== 8 || welcome.getUint32(0) !== 0x11000000 || welcome.getUint32(4) !== 0)
+        throw Error("Invalid WELCOME");
       if (closed) {
         fetch(relayBase + "api/v1/session", options("DELETE", token, null, {}, undefined, true)).catch(() => {});
         return;

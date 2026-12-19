@@ -438,6 +438,8 @@ static void upgrade(void) {
   char *old = setting("WEB_STATS_PORT");
   int port = choose_port(old && *old ? port_number(old) : 0);
   profiles_update(profiles, port);
+  if (opt.max_sessions)
+    json_object_object_add(cfg, "max_sessions", json_object_new_int(opt.max_sessions));
   if (opt.theme)
     site(cfg, false);
   validate_pair(CURRENT, fmt("%s/build/mtproto-proxy", source));
@@ -456,7 +458,7 @@ static void upgrade(void) {
   programs_install();
   write_text(CURRENT "/bundle", bundle(CURRENT), 0400);
   write_text(PROFILES, encode(profiles), 0400);
-  if (opt.theme)
+  if (opt.theme || opt.max_sessions)
     write_text(CONFIG, encode(cfg), 0);
   update_setting("WEB_STATS_PORT", fmt("%d", port));
   if (opt.tag)
@@ -562,6 +564,20 @@ void web(void) {
   } else if (same(opt.action, "check")) {
     ready();
     info("Relay, backend and upstream RPC are ready.");
+    if (opt.ws_check) {
+      require(geteuid() == 0, "Use sudo to check the private WEB profile.");
+      bool dd = same(opt.mode, "dd");
+      private_file(PROFILES);
+      Json *profile = find_profile(json(PROFILES), client_secret(), dd);
+      require(profile && same(field(profile, "carrier_mode"), "websocket"),
+              "This check needs an enabled multiplexed websocket profile.");
+      Json *cfg = json(CONFIG);
+      require(!get(cfg, "base_path") || !*field(cfg, "base_path"), "This check supports root deployments.");
+      const char *host = field(cfg, "public_hostname");
+      hostname_check(host);
+      ws_check(host, field(profile, "secret"), opt.origin_check);
+      return;
+    }
     if (opt.public_check)
       https(json(CONFIG), 10);
     if (geteuid() == 0)

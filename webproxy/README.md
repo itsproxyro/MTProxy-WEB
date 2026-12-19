@@ -123,7 +123,46 @@ sudo /opt/mtproxy-web/bin/webproxyctl carrier https-lanes
 sudo /opt/mtproxy-web/bin/webproxyctl carrier https
 ```
 
-The optional `max_sessions` setting in `/etc/mtproxy-web/relay.json` defaults to 128 and accepts 1 through 1024. Restart the relay after editing. At the limit, new sessions receive HTTP 503 with `Retry-After: 1`. The relay allows 128 streams per session, 4096 streams globally and 1024 HTTP or WebSocket peers. Each stream uses one backend TCP socket. An HTTP origin can use additional sockets. The relay unit reserves 16,384 descriptors. Accounted carrier buffers are limited to 32 MiB per session and 512 MiB globally. Monitor `tproxy_sessions_active`, `tproxy_streams_active` and `tproxy_buffered_bytes` before raising limits.
+The optional `max_sessions` setting in `/etc/mtproxy-web/relay.json` defaults to 128 and accepts 1 through 1024. Restart the relay after editing. At the limit, new sessions receive HTTP 503 with `Retry-After: 1`. The relay allows 128 streams per session, 4096 streams globally and 3072 public HTTP or WebSocket peers plus 32 separate admin connections. Each stream uses one backend TCP socket. An HTTP origin can use additional sockets. The relay unit reserves 16,384 descriptors. Accounted carrier buffers are limited to 32 MiB per session and 512 MiB globally. Monitor `tproxy_sessions_active`, `tproxy_streams_active` and `tproxy_buffered_bytes` before raising limits.
+
+## Testing a multiplexed WebSocket deployment
+
+For an existing installation, keep the same carrier and credentials. To set a
+session limit during upgrade, use the newly built controller. Back up the
+installation before upgrading. The WEB services restart and users reconnect.
+Omit the option to preserve the current limit.
+
+```bash
+bash webproxy/build.sh &&
+sudo ./webproxy/build/webproxyctl upgrade --max-sessions 512
+```
+
+With the carrier set to `websocket`, run both checks from the server.
+
+```bash
+sudo /opt/mtproxy-web/bin/webproxyctl check --websocket --origin
+sudo /opt/mtproxy-web/bin/webproxyctl check --websocket
+sudo bash webproxy/webproxy-check.sh 30
+```
+
+The first probe pins the domain to 127.0.0.1 and requires a trusted certificate
+at Caddy. The second uses system DNS. Each opens a short-lived root-path session,
+checks WELCOME and HTTP 101, verifies the negotiated subprotocol, exchanges a ping
+and pong, and requests cleanup. Add `--secret-mode dd` for an enabled dd profile.
+The probe does not log tokens or transfer Telegram messages. Check for CF-Ray on
+the public response. A private origin CA might only be trusted by the edge.
+
+For first installation the launcher checks the direct A record. After the site
+and its TLS certificate are ready you can test the proxied hostname. Keep
+WebSockets enabled and use Full (strict) with a valid origin certificate. Avoid
+cache overrides and script rewriting for the bridge query and carrier routes.
+Review Cloudflare events for the initial requests if only the public check fails.
+Keep raw logs, bridge URLs and session headers private.
+
+A session represents a client transport. Multiple logical streams share it.
+Watch stream usage as well as sessions. The backend has a 4096 connection cap.
+Leave reserve for bursts. A single WebSocket loss still requires the affected
+client to reconnect. The relay never replays previously sent WebSocket messages.
 
 ## Refresh and rollback
 

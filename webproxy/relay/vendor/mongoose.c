@@ -5314,7 +5314,9 @@ static void http_cb(struct mg_connection *c, int ev, void *ev_data) {
         // prematurely, see #2592
         MG_ERROR(("HTTP parse, %lu bytes", c->recv.len));
         c->is_draining = 1;
+#if MG_ENABLE_LOG
         mg_hexdump(buf, c->recv.len - ofs > 16 ? 16 : c->recv.len - ofs);
+#endif
         c->recv.len = 0;
         return;
       }
@@ -5398,6 +5400,10 @@ static void http_cb(struct mg_connection *c, int ev, void *ev_data) {
 
       if (c->is_accepted) c->pfn_data = c;  // Response started
       mg_call(c, MG_EV_HTTP_MSG, &hm);  // Handler sets pfn_data NULL when done
+      if (c->is_websocket) {
+        c->ws_pending = ofs < c->recv.len;
+        break;  // Bytes following the upgrade belong to the WS parser.
+      }
       if (c->is_accepted && c->pfn_data == NULL) {
         struct mg_str *cc = mg_http_get_header(&hm, "Connection");
         if (cc != NULL && mg_strcasecmp(*cc, mg_str("close")) == 0) {
@@ -16238,9 +16244,7 @@ static void iolog(struct mg_connection *c, char *buf, long n, bool r) {
     } else {
       mg_iobuf_del(&c->send, 0, (size_t) n);
       // if (c->send.len == 0) mg_iobuf_resize(&c->send, 0);
-      if (c->send.len == 0) {
-        MG_EPOLL_MOD(c, 0);
-      }
+      // The next mg_iotest synchronizes both read and write interest.
       mg_call(c, MG_EV_WRITE, &n);
     }
   }
@@ -16497,7 +16501,7 @@ static void connect_conn(struct mg_connection *c) {
     c->is_connecting = 0;
     setlocaddr(FD(c), &c->loc);
     mg_call(c, MG_EV_CONNECT, NULL);
-    MG_EPOLL_MOD(c, 0);
+    // mg_iotest updates write interest after the connect callback.
     if (c->is_tls_hs) mg_tls_handshake(c);
     if (!c->is_tls_hs) c->is_tls = 0;  // user did not call mg_tls_init()
   } else {
@@ -16664,7 +16668,25 @@ static void mg_iotest(struct mg_mgr *mgr, int ms) {
   for (struct mg_connection *c = mgr->conns; c != NULL; c = c->next) {
     c->is_readable = c->is_writable = 0;
     if (c->rtls.len > 0 || mg_tls_pending(c) > 0) ms = 1, c->is_readable = 1;
-    if (can_write(c)) MG_EPOLL_MOD(c, 1);
+    // A readable socket with no downstream credit must not keep waking epoll.
+    // Keep write readiness independent, including during a nonblocking dial.
+    bool wr = can_write(c);
+    if (!c->is_closing && !c->is_resolving && FD(c) != MG_INVALID_SOCKET &&
+        (c->epoll_paused != c->is_full || c->epoll_writing != wr)) {
+      bool parked = c->is_full && !wr;
+      bool was_parked = c->epoll_paused && !c->epoll_writing;
+      int op = parked ? EPOLL_CTL_DEL : was_parked ? EPOLL_CTL_ADD : EPOLL_CTL_MOD;
+      struct epoll_event event = {0, {c}};
+      if (!c->is_full) event.events |= EPOLLIN;
+      if (wr) event.events |= EPOLLOUT;
+      if (epoll_ctl(mgr->epoll_fd, op, FD(c), &event) == 0) {
+        c->epoll_paused = c->is_full;
+        c->epoll_writing = wr;
+      } else {
+        mg_error(c, "epoll interest update failed");
+        ms = 0;
+      }
+    }
     if (c->is_closing) ms = 1;
     max++;
   }
@@ -30671,8 +30693,9 @@ static void mg_ws_cb(struct mg_connection *c, int ev, void *ev_data) {
   bool msk = false;  // is this frame masked ?
   size_t ofs = (size_t) c->pfn_data;
 
-  // assert(ofs < c->recv.len);
-  if (ev == MG_EV_READ) {
+  if (ev == MG_EV_READ || (ev == MG_EV_POLL && c->ws_pending && !c->is_full)) {
+    c->ws_pending = 0;
+    if (c->is_closing || c->is_draining) return;
     if (c->is_client && !c->is_websocket && mg_ws_client_handshake(c)) return;
 
     while (ws_process(c->recv.buf + ofs, c->recv.len - ofs, &msg, &msk) > 0) {
@@ -30745,6 +30768,11 @@ static void mg_ws_cb(struct mg_connection *c, int ev, void *ev_data) {
         mg_iobuf_del(&c->recv, 0, ofs);
         ofs = 0;
         c->pfn_data = NULL;
+      }
+      if (c->is_full || c->is_closing || c->is_draining) {
+        c->ws_pending = c->recv.len > ofs;
+        c->is_readable = 0;
+        break;
       }
     }
   }

@@ -118,7 +118,7 @@ static const char *status_reason(int status) {
 void http_reply(struct mg_connection *connection, int status, const char *extra,
                 const void *body, size_t size) {
   connection->pfn_data = connection;
-  mg_printf(connection, "HTTP/1.1 %d %s\r\nConnection: close\r\nCache-Control: no-store\r\n%s",
+  mg_printf(connection, "HTTP/1.1 %d %s\r\nConnection: close\r\nCache-Control: no-store, no-transform\r\n%s",
             status, status_reason(status), extra ? extra : "");
   if (status != 204 && status != 304) mg_printf(connection, "Content-Length: %lu\r\n", (unsigned long) size);
   mg_send(connection, "\r\n", 2);
@@ -139,10 +139,10 @@ static void serve_bridge(struct peer *peer, struct profile *profile) {
   struct bootstrap *item = issue_bootstrap(peer->relay, profile);
   unsigned char random[18];
   if (!item || RAND_bytes(random, sizeof(random)) != 1) {
-    not_found(peer->connection);
+    retry_later(peer->connection);
     return;
   }
-  char nonce[25], headers[2048], entry[640];
+  char nonce[25], headers[2048], entry[1024];
   const struct config *config = &peer->relay->config;
   base64url(random, sizeof(random), nonce);
   snprintf(headers, sizeof(headers),
@@ -158,10 +158,14 @@ static void serve_bridge(struct peer *peer, struct profile *profile) {
       "img-src 'none'; manifest-src 'none'; media-src 'none'; object-src 'none'; script-src 'nonce-%s'; "
       "style-src 'none'; worker-src 'none'; sandbox allow-same-origin allow-scripts\r\n",
       config->hostname, nonce);
-  snprintf(entry, sizeof(entry), "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
-      "<title>Telegram Web Proxy</title></head><body><script nonce=\"%s\">"
+  int entry_size = snprintf(entry, sizeof(entry), "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+      "<title>Telegram Web Proxy</title></head><body><script data-cfasync=\"false\" nonce=\"%s\">"
       "const relayBase=\"https://%s%s\",bootstrap=\"%s\",carrierMode=\"%s\";\n",
       nonce, config->hostname, config->base, item->token, carrier_name(profile->carrier));
+  if (entry_size < 0 || (size_t)entry_size >= sizeof(entry)) {
+    retry_later(peer->connection);
+    return;
+  }
   static const char suffix[] = "</script></body></html>";
   struct mg_iobuf body = {0};
   mg_iobuf_add(&body, body.len, entry, strlen(entry));
@@ -348,6 +352,7 @@ static void websocket_request(struct peer *peer, struct mg_http_message *request
     not_found(peer->connection);
     return;
   }
+  ++peer->relay->ws_active;
   peer->web_socket = true;
   peer->session = session;
   peer->stream = stream;
@@ -356,6 +361,7 @@ static void websocket_request(struct peer *peer, struct mg_http_message *request
   peer->last_ws = session->activity = mg_millis();
   peer->ping_at = peer->last_ws + POLL_MS;
   mg_ws_upgrade(peer->connection, request, NULL);
+  if (peer->connection->is_websocket) ++peer->relay->ws_upgrades;
 }
 
 static enum batch_result receive_ws(struct peer *peer, struct mg_str data) {
@@ -364,12 +370,15 @@ static enum batch_result receive_ws(struct peer *peer, struct mg_str data) {
                      stream && !stream->opened);
 }
 
-static void release_ws_wait(struct peer *peer) {
+void release_ws_wait(struct peer *peer) {
+  if (!peer->ws_wait.len) return;
+  if (peer->session) peer->session->ws_waiting -= peer->ws_wait.len;
   peer->relay->ws_waiting -= peer->ws_wait.len;
   mg_iobuf_free(&peer->ws_wait);
 }
 
 static void reject_ws(struct peer *peer) {
+  ++peer->relay->ws_rejected;
   release_ws_wait(peer);
   detach_peer(peer);
   mg_ws_send(peer->connection, "", 0, WEBSOCKET_OP_CLOSE);
@@ -384,25 +393,33 @@ static void apply_ws(struct peer *peer, struct mg_ws_message *message) {
     reject_ws(peer);
     return;
   }
-  size_t waiting = peer->ws_wait.len, size = message->data.len;
-  enum batch_result result = waiting ? BATCH_BLOCKED : receive_ws(peer, message->data);
+  size_t size = message->data.len;
+  enum batch_result result = receive_ws(peer, message->data);
   if (result == BATCH_OK) return;
-  if (result == BATCH_BAD || size > BATCH_MAX - waiting ||
-      size > SESSION_BYTES_MAX - peer->relay->ws_waiting ||
-      mg_iobuf_add(&peer->ws_wait, waiting, message->data.buf, size) != size) {
+  // The parser stops at this message boundary until retry_ws resumes it.
+  if (result == BATCH_BAD || peer->ws_wait.len || size > BATCH_MAX ||
+      size > SESSION_BYTES_MAX - session->ws_waiting ||
+      size > RELAY_BYTES_MAX / 4 - peer->relay->ws_waiting ||
+      mg_iobuf_add(&peer->ws_wait, 0, message->data.buf, size) != size) {
     reject_ws(peer);
     return;
   }
-  if (!waiting) peer->ws_wait_until = peer->last_ws + 30000;
+  ++peer->relay->ws_pauses;
+  peer->ws_wait_until = peer->last_ws + 30000;
+  peer->ws_retry_at = peer->last_ws + 10;
+  session->ws_waiting += size;
   peer->relay->ws_waiting += size;
   peer->connection->is_full = 1;
 }
 
 static void retry_ws(struct peer *peer, uint64_t now) {
   if (peer->session == NULL || now >= peer->ws_wait_until) {
+    ++peer->relay->ws_wait_timeouts;
     reject_ws(peer);
     return;
   }
+  if (now < peer->ws_retry_at) return;
+  peer->ws_retry_at = now + 10;
   enum batch_result result = receive_ws(peer, mg_str_n((const char *) peer->ws_wait.buf, peer->ws_wait.len));
   if (result == BATCH_OK) {
     release_ws_wait(peer);
@@ -592,6 +609,9 @@ static void public_request(struct peer *peer, struct mg_http_message *request) {
     else public_static(peer, request);
     return;
   }
+#if MG_MAX_HTTP_HEADERS > 30
+  if (request->headers[30].name.len) ++peer->relay->headers_over_30;
+#endif
   if (!canonical_host(config, request)) {
     not_found(connection);
     return;
@@ -610,6 +630,7 @@ static void public_request(struct peer *peer, struct mg_http_message *request) {
   struct mg_str route = mg_str_n(request->uri.buf + base, request->uri.len - base);
   if (ws_kind == SESSION && string_eq(route, "api/v1/ws")) {
     websocket_request(peer, request, ws, ws_id);
+    if (!connection->is_websocket) ++peer->relay->ws_handshake_rejected;
   } else if (kind != EXTERNAL && headers_named(request, "Cookie") == 0) {
     if (string_eq(route, "api/v1/session")) {
       session_request(peer, request, auth, kind);
@@ -723,15 +744,33 @@ static void admin_request(struct peer *peer, struct mg_http_message *request) {
     }
     http_reply(peer->connection, 200, "Content-Type: text/plain; charset=utf-8\r\n", "ok\n", 3);
   } else if (string_eq(request->uri, "/metrics")) {
-    char body[768];
+    char body[3072];
     int length = snprintf(body, sizeof(body), "tproxy_process_id %d\ntproxy_process_start_seconds %jd\ntproxy_sessions_active %zu\ntproxy_streams_active %zu\n"
         "tproxy_sessions_limit %zu\ntproxy_buffered_bytes %zu\n"
         "tproxy_sessions_created_total %" PRIu64 "\ntproxy_sessions_closed_total %" PRIu64 "\n"
         "tproxy_streams_opened_total %" PRIu64 "\ntproxy_streams_rejected_total %" PRIu64 "\n"
-        "tproxy_bytes_up_total %" PRIu64 "\ntproxy_bytes_down_total %" PRIu64 "\n",
+        "tproxy_bytes_up_total %" PRIu64 "\ntproxy_bytes_down_total %" PRIu64 "\n"
+        "tproxy_bridge_issued_total %" PRIu64 "\ntproxy_bootstrap_full_total %" PRIu64 "\n"
+        "tproxy_session_full_total %" PRIu64 "\ntproxy_headers_over_30_total %" PRIu64 "\n"
+        "tproxy_ws_upgrades_total %" PRIu64 "\ntproxy_ws_rejected_total %" PRIu64 "\n"
+        "tproxy_ws_timeouts_total %" PRIu64 "\ntproxy_ws_disconnected_total %" PRIu64 "\n"
+        "tproxy_peers_active %zu\ntproxy_peers_limit %u\ntproxy_peers_full_total %" PRIu64 "\n"
+        "tproxy_streams_limit %u\ntproxy_ws_active %zu\ntproxy_ws_waiting_bytes %zu\n"
+        "tproxy_ws_attach_timeouts_total %" PRIu64 "\ntproxy_ws_handshake_rejected_total %" PRIu64 "\n"
+        "tproxy_ws_pauses_total %" PRIu64 "\ntproxy_ws_wait_timeouts_total %" PRIu64 "\n"
+        "tproxy_ws_drain_timeouts_total %" PRIu64 "\ntproxy_backend_dial_failed_total %" PRIu64 "\n",
         (int) getpid(), (intmax_t) process_started, relay->session_count, relay->stream_count, relay->config.max_sessions, relay->buffered,
         relay->sessions_created, relay->sessions_closed,
-        relay->streams_opened, relay->streams_rejected, relay->bytes_up, relay->bytes_down);
+        relay->streams_opened, relay->streams_rejected, relay->bytes_up, relay->bytes_down,
+        relay->bridge_issued, relay->bootstrap_full, relay->session_full, relay->headers_over_30,
+        relay->ws_upgrades, relay->ws_rejected, relay->ws_timeouts, relay->ws_disconnected,
+        relay->peer_count, (unsigned) PEERS_MAX, relay->peers_full, (unsigned) STREAMS_GLOBAL_MAX,
+        relay->ws_active, relay->ws_waiting, relay->ws_attach_timeouts, relay->ws_handshake_rejected,
+        relay->ws_pauses, relay->ws_wait_timeouts, relay->ws_drain_timeouts, relay->backend_dial_failed);
+    if (length < 0 || (size_t) length >= sizeof(body)) {
+      retry_later(peer->connection);
+      return;
+    }
     http_reply(peer->connection, 200, "Content-Type: text/plain; version=0.0.4\r\n", body, (size_t) length);
   } else {
     not_found(peer->connection);
@@ -742,9 +781,11 @@ static void event_for_listener(struct mg_connection *connection, int event, void
   if (connection->is_listening) return;
   if (event == MG_EV_ACCEPT) {
     struct relay *relay = connection->fn_data;
-    struct peer *peer = relay->peer_count < PEERS_MAX ? calloc(1, sizeof(*peer)) : NULL;
+    bool space = admin ? relay->admin_count < ADMIN_PEERS_MAX : relay->peer_count < PEERS_MAX;
+    struct peer *peer = space ? calloc(1, sizeof(*peer)) : NULL;
     connection->fn_data = peer;
     if (peer == NULL) {
+      if (!admin) ++relay->peers_full;
       connection->is_closing = 1;
       return;
     }
@@ -752,7 +793,8 @@ static void event_for_listener(struct mg_connection *connection, int event, void
     peer->relay = relay;
     peer->admin = admin;
     peer->until = mg_millis() + 10000;
-    ++relay->peer_count;
+    if (admin) ++relay->admin_count;
+    else ++relay->peer_count;
     return;
   }
   if (event == MG_EV_OPEN) return;
@@ -783,16 +825,25 @@ static void event_for_listener(struct mg_connection *connection, int event, void
     read_origin(peer, false);
   } else if (event == MG_EV_POLL) {
     uint64_t now = mg_millis();
-    if (peer->ws_wait.len && !connection->is_draining) retry_ws(peer, now);
+    if (peer->web_socket && connection->is_draining) {
+      if (!peer->drain_until) peer->drain_until = now + WS_DRAIN_MS;
+      if (now >= peer->drain_until) {
+        ++peer->relay->ws_drain_timeouts;
+        connection->is_closing = 1;
+      }
+    } else if (peer->ws_wait.len && !connection->is_closing) retry_ws(peer, now);
     if (!peer->web_socket && !peer->flow && now >= peer->until) connection->is_closing = 1;
   } else if (event == MG_EV_CLOSE) {
+    if (peer->web_socket && peer->session) ++peer->relay->ws_disconnected;
     if (peer->origin) {
       peer->origin->fn_data = NULL;
       peer->origin->is_closing = 1;
     }
     release_ws_wait(peer);
     detach_peer(peer);
-    --peer->relay->peer_count;
+    if (peer->web_socket) --peer->relay->ws_active;
+    if (peer->admin) --peer->relay->admin_count;
+    else --peer->relay->peer_count;
     connection->fn_data = NULL;
     free(peer);
   }

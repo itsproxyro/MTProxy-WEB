@@ -4,6 +4,9 @@ OBJECT_DIR ?= ../build/relay
 STATS_OUT ?= ../build/mtproxy-stats
 SQLITE_LIBS ?= -lsqlite3
 CPPFLAGS += -D_GNU_SOURCE -DMG_TLS=0 -DMG_ENABLE_LOG=0 -DMG_ENABLE_IPV6=1
+# Keep the HTTP message layout identical for Mongoose and all its callers.
+# Allow browser and reverse-proxy metadata within the existing byte limit.
+CPPFLAGS += -DMG_MAX_HTTP_HEADERS=64 -DMG_SOCK_LISTEN_BACKLOG_SIZE=1024
 CFLAGS ?= -O2 -g
 RELAY_CFLAGS = -std=c11 -Wall -Wextra -Wformat=2 -Wshadow
 RELAY_OBJECTS = $(addprefix $(OBJECT_DIR)/,auth.o secret.o config.o http.o state.o mongoose.o)
@@ -47,7 +50,7 @@ $(OBJECT_DIR)/mongoose.o: vendor/mongoose.c vendor/mongoose.h Makefile | $(OBJEC
 
 -include $(RELAY_OBJECTS:.o=.d) $(OBJECT_DIR)/stats-server.d $(OBJECT_DIR)/stats-discovery.d $(OBJECT_DIR)/stats-client-ips.d $(OBJECT_DIR)/stats-resources.d
 
-CTL_OBJECTS = $(addprefix $(OBJECT_DIR)/ctl-,main.o files.o web.o dashboard.o)
+CTL_OBJECTS = $(addprefix $(OBJECT_DIR)/ctl-,main.o files.o web.o dashboard.o probe.o)
 ctl: ../build/webproxyctl
 ../build/webproxyctl: $(CTL_OBJECTS) $(OBJECT_DIR)/secret.o
 	$(CC) $(LDFLAGS) -o $@ $^ -ljson-c -lcurl -lcrypto

@@ -44,9 +44,13 @@ static bool queue_frame(struct stream *stream, enum frame_type type, const void 
     (unsigned char) (stream->id >> 8), (unsigned char) stream->id, 0, 0, 0, 0
   };
   write_u32(header + 4, (uint32_t) size);
-  // Pending buffers have exact-size allocation. Reserve the whole frame once
-  // so a second growth never recopies the existing queue for its payload.
-  if (!mg_iobuf_resize(pending, position + count)) return false;
+  // Grow in steps. Appending a control frame must not copy a large backlog.
+  if (position + count > pending->size) {
+    size_t capacity = position + count;
+    if (pending->size && capacity < pending->size * 2) capacity = pending->size * 2;
+    if (capacity > SESSION_BYTES_MAX) capacity = SESSION_BYTES_MAX;
+    if (!mg_iobuf_resize(pending, capacity)) return false;
+  }
   memcpy(pending->buf + position, header, sizeof(header));
   if (size) memcpy(pending->buf + position + sizeof(header), data, size);
   pending->len = position + count;
@@ -87,8 +91,10 @@ struct bootstrap *issue_bootstrap(struct relay *relay, struct profile *profile) 
     item->session = NULL;
     item->consumed = false;
     item->until = now + BOOTSTRAP_MS;
+    ++relay->bridge_issued;
     return item;
   }
+  ++relay->bootstrap_full;
   return NULL;
 }
 
@@ -110,7 +116,10 @@ struct session *find_session(struct relay *relay, struct mg_str token) {
 
 struct session *create_session(struct relay *relay, struct bootstrap *bootstrap) {
   if (bootstrap->consumed) return bootstrap->session;
-  if (relay->session_count >= relay->config.max_sessions) return NULL;
+  if (relay->session_count >= relay->config.max_sessions) {
+    ++relay->session_full;
+    return NULL;
+  }
   struct session *session = calloc(1, sizeof(*session));
   if (session == NULL) return NULL;
   if (!make_token(&relay->config, SESSION, session->token)) {
@@ -126,6 +135,7 @@ struct session *create_session(struct relay *relay, struct bootstrap *bootstrap)
   ++relay->sessions_created;
   bootstrap->consumed = true;
   bootstrap->session = session;
+  session->bootstrap = bootstrap;
   return session;
 }
 
@@ -198,7 +208,10 @@ static void open_stream(struct stream *stream) {
   ++session->relay->streams_opened;
   stream->dial_until = mg_millis() + DIAL_MS;
   stream->backend = mg_connect(&session->relay->mgr, session->profile->backend, backend_event, stream);
-  if (stream->backend == NULL) close_stream(stream, true);
+  if (stream->backend == NULL) {
+    ++session->relay->backend_dial_failed;
+    close_stream(stream, true);
+  }
 }
 
 static void finish_poll(struct flow *flow, uint64_t cursor) {
@@ -217,6 +230,7 @@ static void ws_finish(struct flow *flow) {
   struct peer *peer = flow->socket;
   if (peer == NULL) return;
   flow->socket = NULL;
+  release_ws_wait(peer);
   peer->flow = NULL;
   peer->session = NULL;
   peer->stream = NULL;
@@ -244,8 +258,11 @@ void close_session(struct session *session) {
   session->closing = true;
   --session->relay->session_count;
   ++session->relay->sessions_closed;
-  for (size_t i = 0; i < BOOTSTRAPS_MAX; ++i) {
-    if (session->relay->bootstraps[i].session == session) session->relay->bootstraps[i].session = NULL;
+  // An expired slot can already have been assigned to a different session.
+  struct bootstrap *item = session->bootstrap;
+  if (item && item->session == session) {
+    item->session = NULL;
+    item->until = 0;
   }
   free_flow(session, &session->main);
   for (struct stream *stream = session->streams; stream; stream = stream->next) {
@@ -257,6 +274,7 @@ void close_session(struct session *session) {
 void detach_peer(struct peer *peer) {
   struct stream *stream = peer->stream;
   struct session *session = peer->session;
+  release_ws_wait(peer);
   if (peer->flow) {
     if (peer->flow->poll == peer) peer->flow->poll = NULL;
     if (peer->flow->socket == peer) peer->flow->socket = NULL;
@@ -341,7 +359,13 @@ static void drain_backend(struct stream *stream) {
     }
   }
   struct mg_iobuf *input = &backend->recv;
+  struct flow *flow = uses_lanes(stream->session->profile->carrier) ?
+      &stream->flow : &stream->session->main;
+  struct mg_connection *socket = flow->socket ? flow->socket->connection : NULL;
+  // Bound the bytes that a slow WebSocket can collect across all its streams.
+  // Leave the remaining DATA at the backend until the socket drains.
   while (input->len && stream->tx_credit) {
+    if (socket && flow->pending.len + socket->send.len >= WS_SEND_HIGH) break;
     size_t size = input->len < CHUNK_MAX ? input->len : CHUNK_MAX;
     if (size > stream->tx_credit) size = stream->tx_credit;
     if (!queue_frame(stream, DATA, input->buf, size)) break;
@@ -349,7 +373,8 @@ static void drain_backend(struct stream *stream) {
     stream->tx_credit -= (uint32_t) size;
     mg_iobuf_del(input, 0, size);
   }
-  backend->is_full = input->len > 0 || !stream->tx_credit;
+  backend->is_full = input->len > 0 || !stream->tx_credit ||
+      (socket && flow->pending.len + socket->send.len >= WS_SEND_HIGH);
 }
 
 static void backend_event(struct mg_connection *connection, int event, void *data) {
@@ -367,6 +392,7 @@ static void backend_event(struct mg_connection *connection, int event, void *dat
       stream->pending_credit += (uint32_t) written;
     }
   } else if (event == MG_EV_CLOSE) {
+    if (!stream->dialed) ++stream->session->relay->backend_dial_failed;
     release(stream->session, connection->send.len);
     stream->backend = NULL;
     close_stream(stream, true);
@@ -489,7 +515,9 @@ static void flush_flow(struct session *session, struct flow *flow, struct stream
   struct peer *peer = flow->socket;
   if (peer == NULL) return;
   struct mg_connection *socket = peer->connection;
+  if (socket->is_closing || socket->is_draining) return;
   if (peer->last_ws + 2 * POLL_MS <= now) {
+    ++session->relay->ws_timeouts;
     detach_peer(peer);
     socket->is_closing = 1;
     return;
@@ -499,7 +527,7 @@ static void flush_flow(struct session *session, struct flow *flow, struct stream
     peer->ping_at = now + POLL_MS;
   }
   // Bytes handed to the socket are capped separately from queued carrier frames.
-  if (flow->pending.len && socket->send.len < BATCH_MAX) {
+  if (flow->pending.len && socket->send.len < WS_SEND_HIGH) {
     size_t size = batch_length(&flow->pending);
     // Mongoose can return just the header length on payload allocation failure.
     // Every queued batch has at least one complete eight-byte stream header.
@@ -508,6 +536,7 @@ static void flush_flow(struct session *session, struct flow *flow, struct stream
       return;
     }
     mg_iobuf_del(&flow->pending, 0, size);
+    if (!flow->pending.len && flow->pending.size > CHUNK_MAX) mg_iobuf_free(&flow->pending);
     release(session, size);
   }
   if (stream && stream->closed && !flow->pending.len) ws_finish(flow);
@@ -519,13 +548,20 @@ void on_tick(struct relay *relay) {
   while (*link) {
     struct session *session = *link;
     if (!session->closing && session->activity + RECONNECT_MS <= now) close_session(session);
-    if (!session->closing) flush_flow(session, &session->main, NULL, now);
+    // A failed upgrade may never be followed by the browser's DELETE.
+    if (!session->closing && session->profile->carrier == WEBSOCKET &&
+        !session->main.socket && session->activity + WS_ATTACH_MS <= now) {
+      ++relay->ws_attach_timeouts;
+      close_session(session);
+    }
     struct stream **next = &session->streams;
     while (*next) {
       struct stream *stream = *next;
       if (!session->closing && !stream->closed) {
-        if (!stream->dialed && stream->dial_until <= now) close_stream(stream, true);
-        else drain_backend(stream);
+        if (!stream->dialed && stream->dial_until <= now) {
+          ++relay->backend_dial_failed;
+          close_stream(stream, true);
+        } else drain_backend(stream);
       }
       if (!session->closing) flush_flow(session, &stream->flow, stream, now);
       if (session->closing || (stream->closed && (!uses_lanes(session->profile->carrier) || stream->closed_until <= now))) {
@@ -538,6 +574,7 @@ void on_tick(struct relay *relay) {
         next = &stream->next;
       }
     }
+    if (!session->closing) flush_flow(session, &session->main, NULL, now);
     if (session->closing) {
       *link = session->next;
       free(session);

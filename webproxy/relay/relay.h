@@ -20,8 +20,12 @@
 #define STREAMS_MAX 128
 #define STREAMS_GLOBAL_MAX 4096
 #define CLOSED_STREAMS_MAX 4096
-#define BOOTSTRAPS_MAX 512
-#define PEERS_MAX 1024
+#define BOOTSTRAPS_MAX (4 * MAX_SESSION_LIMIT)
+#define PEERS_MAX (3 * MAX_SESSION_LIMIT)
+#define ADMIN_PEERS_MAX 32
+#define WS_SEND_HIGH (256 * 1024)
+#define WS_DRAIN_MS 5000
+#define WS_ATTACH_MS 30000
 #define STREAM_RECORDS_MAX (STREAMS_GLOBAL_MAX * 2)
 #define HEADER_MAX (16 * 1024)
 #define BATCH_MAX (2 * 1024 * 1024)
@@ -84,8 +88,13 @@ struct relay {
   struct session *sessions;
   struct mg_connection *listener;
   struct mg_connection *admin;
-  size_t session_count, stream_count, stream_records, peer_count, buffered, ws_waiting;
+  size_t session_count, stream_count, stream_records, peer_count, admin_count, buffered, ws_waiting;
+  uint64_t peers_full, ws_attach_timeouts, ws_pauses, ws_wait_timeouts, ws_drain_timeouts;
+  uint64_t ws_handshake_rejected, backend_dial_failed;
+  size_t ws_active;
   uint64_t sessions_created, sessions_closed, streams_opened, streams_rejected;
+  uint64_t bridge_issued, bootstrap_full, session_full, headers_over_30;
+  uint64_t ws_upgrades, ws_rejected, ws_timeouts, ws_disconnected;
   uint64_t bytes_up, bytes_down, tock;
 };
 
@@ -100,6 +109,8 @@ struct session {
   struct relay *relay;
   struct session *next;
   struct profile *profile;
+  struct bootstrap *bootstrap;
+  size_t ws_waiting;
   struct stream *streams;
   struct flow main;
   char token[TOKEN_LEN + 1];
@@ -128,7 +139,7 @@ struct peer {
   struct stream *stream;
   struct flow *flow;
   struct mg_iobuf ws_wait;
-  uint64_t until, ping_at, last_ws, ws_wait_until;
+  uint64_t until, ping_at, last_ws, ws_wait_until, ws_retry_at, drain_until;
   bool admin, web_socket, upgrading, tunnel, origin_replied;
 };
 
@@ -166,6 +177,7 @@ void http_reply(struct mg_connection *connection, int status, const char *extra,
                 const void *body, size_t size);
 void not_found(struct mg_connection *connection);
 void retry_later(struct mg_connection *connection);
+void release_ws_wait(struct peer *peer);
 void peer_event(struct mg_connection *connection, int event, void *data);
 
 #endif

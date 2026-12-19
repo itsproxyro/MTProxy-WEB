@@ -36,7 +36,8 @@ typedef struct json_object Json;
 struct options {
   char *action, *sub, *domain, *site, *upstream, *theme, *carrier, *nat, *ip, *tag, *live, *admin, *mode;
   int ports[3], stats, native, port, wait;
-  bool dd, rotate, update, public_check;
+  bool dd, rotate, update, public_check, ws_check, origin_check;
+  int max_sessions;
 };
 extern struct options opt;
 extern char *source;
@@ -96,6 +97,8 @@ void show_dashboard(const char *etc);
 void stats(void);
 void prepare(void);
 void web(void);
+void hostname_check(const char *s);
+void ws_check(const char *host, const char *secret, bool local);
 void ready(void);
 void recover_refresh(void);
 void check_ports(void);

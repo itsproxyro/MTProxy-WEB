@@ -15,8 +15,9 @@ static void help(void) {
   puts("webproxyctl prepare | start DOMAIN [--theme NAME] [-P TAG] [--enable-dd]\n"
        "webproxyctl install --domain DOMAIN (--site-dir DIR | --site-upstream URL) [--enable-dd]\n"
        "webproxyctl upgrade [--theme NAME] [--stats-port PORT] [--proxy-tag TAG | --clear-proxy-tag] "
-       "[--enable-dd]\n"
+       "[--enable-dd] [--max-sessions N]\n"
        "webproxyctl refresh | rollback | check [--public] | carrier MODE\n"
+       "webproxyctl check --websocket [--origin] [--secret-mode plain|dd]\n"
        "webproxyctl link [--secret-mode plain|dd]\n"
        "webproxyctl stats link | stats enable [--ip IP] [--update-caddy] [--native-port PORT|auto] "
        "[--rotate]\n"
@@ -54,7 +55,7 @@ char *detect_ip(bool public_only) {
     s[strcspn(s, "\r\n")] = 0;
   return valid_ip(s, true) ? s : NULL;
 }
-static void hostname_check(const char *s) {
+void hostname_check(const char *s) {
   require(s && strlen(s) <= 253 && strchr(s, '.'), "Use a lowercase DNS hostname.");
   char *p = fmt("%s", s), *label;
   while ((label = strsep(&p, "."))) {
@@ -99,6 +100,14 @@ static void parse(int argc, char **argv) {
     char *arg = argv[i++], *value = NULL;
     if (same(arg, "--enable-dd") && (upgrade || install || start)) {
       opt.dd = true;
+      continue;
+    }
+    if (same(arg, "--websocket") && same(opt.action, "check")) {
+      opt.ws_check = true;
+      continue;
+    }
+    if (same(arg, "--origin") && same(opt.action, "check")) {
+      opt.origin_check = true;
       continue;
     }
     if (same(arg, "--public") && same(opt.action, "check")) {
@@ -161,7 +170,9 @@ static void parse(int argc, char **argv) {
       opt.live = value;
     else if (same(arg, "--caddy-admin") && (install || enable))
       opt.admin = value;
-    else if (same(arg, "--secret-mode") && link_cmd)
+    else if (same(arg, "--max-sessions") && upgrade)
+      opt.max_sessions = numeric(value, 1, 1024);
+    else if (same(arg, "--secret-mode") && (link_cmd || same(opt.action, "check")))
       opt.mode = value;
     else if (same(arg, "--ip") && (enable || http))
       opt.ip = value;
@@ -172,6 +183,9 @@ static void parse(int argc, char **argv) {
     else
       fail("Unsupported or conflicting option: %s", arg);
   }
+  require(!opt.origin_check || opt.ws_check, "--origin requires --websocket.");
+  require(!opt.ws_check || !opt.public_check, "Use --websocket and --public separately.");
+  require(link_cmd || opt.ws_check || same(opt.mode, "plain"), "--secret-mode requires link or check --websocket.");
   if (start || install)
     hostname_check(opt.domain);
   if (install)
