@@ -4430,13 +4430,14 @@ static bool mg_http_parse_headers(const char *s, const char *end,
 
 int mg_http_parse(const char *s, size_t len, struct mg_http_message *hm) {
   int is_response, req_len = mg_http_get_request_len((unsigned char *) s, len);
-  const char *end = s == NULL ? NULL : s + req_len, *qs;  // Cannot add to NULL
+  const char *end, *qs;
   const struct mg_str *cl;
   size_t n;
   bool version_prefix_valid;
 
   memset(hm, 0, sizeof(*hm));
   if (req_len <= 0) return req_len;
+  end = s + req_len;
 
   hm->message.buf = hm->head.buf = (char *) s;
   hm->body.buf = (char *) end;
@@ -5296,6 +5297,8 @@ static int skip_chunk(const char *buf, int len, int *pl, int *dl) {
 }
 
 static void http_cb(struct mg_connection *c, int ev, void *ev_data) {
+  // Never turn a truncated inbound request into a complete request on EOF.
+  if (c->is_accepted && (ev == MG_EV_CLOSE || c->is_closing)) return;
   if (ev == MG_EV_READ || ev == MG_EV_CLOSE ||
       (ev == MG_EV_POLL && c->is_accepted && !c->is_draining &&
        c->recv.len > 0)) {  // see #2796
@@ -5312,6 +5315,10 @@ static void http_cb(struct mg_connection *c, int ev, void *ev_data) {
       if (n < 0) {
         // We don't use mg_error() here, to avoid closing pipelined requests
         // prematurely, see #2592
+        if (c->is_accepted) {
+          mg_error(c, "HTTP parse");
+          return;
+        }
         MG_ERROR(("HTTP parse, %lu bytes", c->recv.len));
         c->is_draining = 1;
 #if MG_ENABLE_LOG
@@ -5322,6 +5329,7 @@ static void http_cb(struct mg_connection *c, int ev, void *ev_data) {
       }
       if (n == 0) break;                 // Request is not buffered yet
       mg_call(c, MG_EV_HTTP_HDRS, &hm);  // Got all HTTP headers
+      if (c->is_closing) return;
       if (c->recv.len != old_len) {
         // User manipulated received data. Wash our hands
         MG_DEBUG(("%lu detaching HTTP handler", c->id));
@@ -16421,9 +16429,12 @@ static bool ioalloc(struct mg_connection *c, struct mg_iobuf *io) {
   bool res = false;
   if (io->len >= MG_MAX_RECV_SIZE) {
     mg_error(c, "MG_MAX_RECV_SIZE");
-  } else if (io->size <= io->len &&
-             !mg_iobuf_resize(io, io->size + MG_IO_SIZE)) {
-    mg_error(c, "OOM");
+  } else if (io->size <= io->len) {
+    // Limit copy amplification when receiving large HTTP bodies and frames.
+    size_t growth = io->size < MG_IO_SIZE ? MG_IO_SIZE : io->size;
+    if (growth > MG_MAX_RECV_SIZE - io->size) growth = MG_MAX_RECV_SIZE - io->size;
+    res = mg_iobuf_resize(io, io->size + growth);
+    if (!res) mg_error(c, "OOM");
   } else {
     res = true;
   }
@@ -30698,7 +30709,32 @@ static void mg_ws_cb(struct mg_connection *c, int ev, void *ev_data) {
     if (c->is_closing || c->is_draining) return;
     if (c->is_client && !c->is_websocket && mg_ws_client_handshake(c)) return;
 
-    while (ws_process(c->recv.buf + ofs, c->recv.len - ofs, &msg, &msk) > 0) {
+    while (ofs < c->recv.len) {
+      // Validate lengths before waiting for a full payload. Control frames
+      // may interrupt fragments but never participate in reassembly.
+      const uint8_t *p = c->recv.buf + ofs;
+      size_t avail = c->recv.len - ofs;
+      if (avail < 2) break;
+      unsigned opcode = p[0] & 15, tag = p[1] & 127;
+      bool control = (opcode & 8) != 0;
+      if ((p[0] & 0x70) || ((p[1] & 128) != 0) == c->is_client ||
+          (control && (!(p[0] & 128) || tag > 125)) ||
+          (opcode == WEBSOCKET_OP_CLOSE && tag == 1) ||
+          (opcode > 2 && opcode < 8) || opcode > 10) {
+        mg_error(c, "invalid WS header");
+        return;
+      }
+      if ((tag == 126 && avail < 4) || (tag == 127 && avail < 10)) break;
+      size_t advertised = tag == 126 ? ((size_t) p[2] << 8) + p[3] :
+                          tag == 127 ? be32(p + 6) : tag;
+      if ((tag == 126 && advertised < 126) ||
+          (tag == 127 && (be32(p + 2) || advertised < 65536)) ||
+          (!control && advertised + (ofs ? ofs - 1 : 0) > MG_WS_MESSAGE_LIMIT) ||
+          (opcode == WEBSOCKET_OP_PING && c->send.len >= MG_WS_MESSAGE_LIMIT)) {
+        mg_error(c, "invalid WS length or queue full");
+        return;
+      }
+      if (!ws_process(c->recv.buf + ofs, avail, &msg, &msk)) break;
       char *s = (char *) c->recv.buf + ofs + msg.header_len;
       struct mg_ws_message m;
       size_t len;

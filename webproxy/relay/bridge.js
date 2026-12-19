@@ -16,9 +16,20 @@
   let port, token, opening, closed, queuedBytes = 0, queuedItems = 0;
 
   const nonce = /^#android=([A-Za-z0-9_-]{43})$/.exec(location.hash)?.[1];
-  history.replaceState(null, "", new URL(relayBase).pathname);
+  let diagnosticSent = false;
+  function diagnostic(code) {
+    if (diagnosticSent || token || closed) return;
+    diagnosticSent = true;
+    try {
+      fetch(relayBase + "api/v1/diagnostic", options("POST", bootstrap, null,
+        {"X-Bridge-Error": code}, undefined, true)).catch(() => {});
+    } catch (error) {}
+  }
+  addEventListener("error", () => diagnostic("error"), {once: true});
+  history.replaceState(null, "", location.pathname);
 
   function frames(buffer) {
+    if (buffer.byteLength > MAX_BATCH) throw Error("Oversized frame batch");
     const view = new DataView(buffer);
     const result = [];
     let offset = 0;
@@ -30,7 +41,7 @@
       result.push({
         type: view.getUint8(offset),
         id: view.getUint32(offset) & 0x00ffffff,
-        bytes: buffer.slice(offset, end),
+        bytes: !offset && end === buffer.byteLength ? buffer : buffer.slice(offset, end),
       });
       offset = end;
     }
@@ -65,7 +76,7 @@
     clearTimeout(lane.next);
     clearTimeout(lane.handshake);
     lane.abort?.abort();
-    lane.socket?.close();
+    try {lane.socket?.close();} catch (error) {}
     queuedBytes -= lane.bytes;
     queuedItems -= lane.queue.length;
     lane.queue.length = 0;
@@ -80,13 +91,16 @@
   function finish(failed) {
     if (closed) return;
     if (failed) {
-      report("failed");
-      port?.postMessage({t: "close"});
+      try {
+        report("failed");
+        port?.postMessage({t: "close"});
+      } catch (error) {}
     }
+    firstFrames.length = 0;
     closed = true;
     transport.abort();
     for (const lane of lanemap.values()) stopLane(lane);
-    port?.close();
+    try {port?.close();} catch (error) {}
     if (token) fetch(relayBase + "api/v1/session", options("DELETE", token, null, {}, undefined, true)).catch(() => {});
   }
 
@@ -98,13 +112,19 @@
       const cancel = () => current.abort();
       transport.signal.addEventListener("abort", cancel, {once: true});
       laneAbort?.addEventListener("abort", cancel, {once: true});
-      const timer = setTimeout(cancel, 35000);
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        transport.signal.removeEventListener("abort", cancel);
+        laneAbort?.removeEventListener("abort", cancel);
+        break;
+      }
+      const timer = setTimeout(cancel, Math.min(35000, remaining));
       let wait = delay;
       try {
         const response = await fetch(relayBase + "api/v1/" + endpoint,
           options(method, credential, body, headers, current.signal));
         // Retry only replayable HTTP operations, never an established WebSocket.
-        if (![502, 503, 504, 520, 522, 524].includes(response.status)) {
+        if (![429, 502, 503, 504, 520, 521, 522, 523, 524].includes(response.status)) {
           const data = await response.arrayBuffer();
           if (data.byteLength > MAX_BATCH) throw Error("Oversized response");
           return {response, data};
@@ -129,12 +149,13 @@
   }
 
   function deliver(data, lane) {
+    const received = data.byteLength;
     for (const frame of frames(data)) {
       if (LANES && frame.id !== lane.id) throw Error("Cross-lane frame");
       if (LANES && frame.type === CLOSE) lane.remoteClose = true;
       if (!frame.id || !closedIDs.has(frame.id)) port.postMessage(frame.bytes, [frame.bytes]);
     }
-    traffic(0, data.byteLength);
+    traffic(0, received);
   }
 
   function ensureLane(id) {
@@ -151,6 +172,7 @@
       size += lane.queue[count++].byteLength;
     }
     if (!count) throw Error("Frame exceeds batch size");
+    if (count === 1) return {body: lane.queue[0], count, size};
     const bytes = new Uint8Array(size);
     for (let i = 0, offset = 0; i < count; ++i) {
       bytes.set(new Uint8Array(lane.queue[i]), offset);
@@ -228,7 +250,7 @@
 
   function socketFailed(lane) {
     if (closed || lane.done) return;
-    if (!LANES || !lane.id) return finish(true);
+    if (!LANES || !lane.id || !lane.connected) return finish(true);
     // A failed media lane must not disconnect unrelated API or download lanes.
     if (!lane.localClose && !lane.remoteClose) localClose(lane.id);
     stopLane(lane);
@@ -248,6 +270,11 @@
       socket.addEventListener("open", () => {
         clearTimeout(timeout);
         if (closed || lane.done) {socket.close(); return;}
+        if (socket.protocol !== protocol) {
+          reject(Error("WebSocket protocol mismatch"));
+          socketFailed(lane);
+          return;
+        }
         lane.connected = true;
         resolve();
         flushSocket(lane);
@@ -256,7 +283,7 @@
         try {
           if (!closed && !lane.done) deliver(event.data, lane);
         } catch (error) {
-          socketFailed(lane);
+          finish(true);
         }
       });
       socket.addEventListener("close", () => {
@@ -319,8 +346,8 @@
   }
 
   async function open(first) {
-    report("connecting");
     try {
+      report("connecting");
       const {response, data} = await http("session", "POST", bootstrap, first, {});
       if (response.status !== 200 || response.headers.get("X-Carrier-Mode") !== carrierMode)
         throw Error("Session rejected");
@@ -354,6 +381,9 @@
       finish(false);
       return;
     }
+    if (ArrayBuffer.isView(value)) {
+      value = value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength);
+    }
     if (!(value instanceof ArrayBuffer)) return;
     try {
       const batch = frames(value);
@@ -381,6 +411,7 @@
     port = channel;
     channel.onmessage = event => onMessage(event.data);
     channel.start();
+    setTimeout(() => { if (!opening && !closed) diagnostic("timeout"); }, 4000);
   }
 
   addEventListener("message", event => {
@@ -389,10 +420,11 @@
     let source;
     try {source = new URL(event.origin);} catch (error) {return;}
     if (source.protocol === "http:" && source.hostname === "127.0.0.1" &&
-        /^[0-9]+$/.test(event.origin.split(":").at(-1)) && source.origin === event.origin) attach(event.ports[0]);
+        source.port && source.origin === event.origin) attach(event.ports[0]);
   });
 
   const native = globalThis.TelegramWebProxy;
+  if (nonce && (!native || typeof native.postMessage !== "function")) diagnostic("missing");
   if (nonce && native && typeof native.postMessage === "function") {
     const channel = {
       start() {},
@@ -401,14 +433,14 @@
         native.postMessage(value instanceof ArrayBuffer ? value : JSON.stringify(value));
       },
     };
+    attach(channel);
     native.onmessage = event => {
       let value = event.data;
       if (typeof value === "string") {
         try {value = JSON.parse(value);} catch (error) {return;}
       }
-      channel.onmessage({data: value});
+      if (channel.onmessage) channel.onmessage({data: value});
     };
-    attach(channel);
     native.postMessage(JSON.stringify({t: "tproxy-android-init", v: 1, nonce}));
   }
 

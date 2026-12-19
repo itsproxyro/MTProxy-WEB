@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include <json-c/json.h>
 #include "../relay/secret.h"
+#include "../relay/workers.h"
 
 #define ETC "/etc/mtproxy-web"
 #define APP "/opt/mtproxy-web"
@@ -37,7 +38,7 @@ struct options {
   char *action, *sub, *domain, *site, *upstream, *theme, *carrier, *nat, *ip, *tag, *live, *admin, *mode;
   int ports[3], stats, native, port, wait;
   bool dd, rotate, update, public_check, ws_check, origin_check;
-  int max_sessions;
+  int max_sessions, workers, worker_port, backend_workers, backend_port_start;
 };
 extern struct options opt;
 extern char *source;
@@ -61,6 +62,9 @@ void info(const char *message);
 void checkpoint(void);
 void begin(void);
 void commit(void);
+bool changed(const char *file);
+void save_release(void);
+void restore_release(void);
 int execute(const char **argv, char **out);
 char *capture(const char **argv);
 bool exists(const char *path);
@@ -85,6 +89,7 @@ bool free_port(int port, bool any);
 char *setting(const char *name);
 char *random_key(int bytes);
 char *fetch(const char *url, int seconds);
+int caddy_version(void);
 void validate_caddy(const char *path);
 void reload_caddy(void);
 bool active(const char *unit);

@@ -42,6 +42,8 @@ void ready(void) {
   const char *backend = fmt("http://127.0.0.1:%d/stats", stats_port);
   struct sockaddr_in addr = {
       .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK), .sin_port = htons(port)};
+  int workers = json_object_get_int(get(cfg, "workers"));
+  bool full_cluster = workers > 1 && !same(opt.action, "check");
   long long end = clock_ms() + 20000;
   do {
     checkpoint();
@@ -55,6 +57,12 @@ void ready(void) {
     char *r = ok ? fetch(url, 1) : NULL, *s = r ? fetch(backend, 1) : NULL;
     ok = s && metric(s, "total_connections") >= 0 && metric(s, "total_ready_targets") > 0 &&
          metric(s, "total_ready_outbound_connections") > 0 && (!tag || metric(s, "proxy_tag_set") == !!*tag);
+    if (ok && full_cluster) {
+      char *report = fetch(fmt("http://127.0.0.1:%d/metrics", admin), 1);
+      const char *line = report ? strstr(report, "tproxy_workers_ready ") : NULL;
+      ok = line && atoi(line + sizeof("tproxy_workers_ready ") - 1) == workers;
+      free(report);
+    }
     free(s);
     free(r);
     if (ok)
@@ -254,8 +262,24 @@ static void links(bool dd) {
   private_file(PROFILES);
   char *key = client_secret();
   require(find_profile(json(PROFILES), key, dd), "Profile disabled. Use upgrade --enable-dd to add dd.");
-  const char *domain = field(json(CONFIG), "public_hostname");
-  char *query = fmt("server=%s&secret=%s%s", domain, dd ? "dd" : "", key);
+  Json *cfg = json(CONFIG);
+  const char *domain = field(cfg, "public_hostname");
+  const char *path = get(cfg, "base_path") ? field(cfg, "base_path") : "";
+  char *query;
+  if (*path) {
+    unsigned char marked[18] = {0x70};
+    size_t n = web_secret(dd ? fmt("dd%s", key) : key, marked + 1);
+    char encoded[25], suffix[3 * 129 + 1];
+    size_t j = 0;
+    require(n && strlen(path) <= 128, "Invalid base path or secret.");
+    base64url(marked, n + 1, encoded);
+    for (const char *c = fmt("/%s", path); *c; ++c) {
+      if (*c == '/') { memcpy(suffix + j, "%2F", 3); j += 3; }
+      else suffix[j++] = *c;
+    }
+    suffix[j] = 0;
+    query = fmt("server=%s%s&secret=%s", domain, suffix, encoded);
+  } else query = fmt("server=%s&secret=%s%s", domain, dd ? "dd" : "", key);
   printf("tg://webproxy?%s\nhttps://t.me/webproxy?%s\n", query, query);
 }
 static int choose_port(int current) {
@@ -330,6 +354,118 @@ static void fresh_paths(void) {
   for (int i = 0; units[i]; i++)
     require(!exists(fmt(UNIT "%s", units[i])), "Unit already installed: %s", units[i]);
 }
+static bool running_image(const char *unit, const char *binary) {
+  char *pid = output("systemctl", "show", unit, "-p", "MainPID", "--value");
+  struct stat expected, actual;
+  return *pid && !same(pid, "0") && strspn(pid, "0123456789") == strlen(pid) &&
+         !stat(binary, &expected) && !stat(fmt("/proc/%s/exe", pid), &actual) &&
+         expected.st_dev == actual.st_dev && expected.st_ino == actual.st_ino;
+}
+static void verify_images(void) {
+  require(running_image(RELAY, APP "/bin/tproxy-server") &&
+          running_image(BACKEND, APP "/bin/mtproto-proxy"),
+          "MainPID does not run the installed relay or backend.");
+  info("Verified running relay and backend executables.");
+}
+static void activate(void) {
+  if (changed(UNIT BACKEND) || changed(UNIT RELAY) || changed(UNIT DASH) || changed(UNIT REFRESH))
+    reload_units();
+  bool backend = changed(UNIT BACKEND) || changed(ENV) || changed(CURRENT "/bundle") ||
+                 changed(APP "/bin/run-backend.sh") || !running_image(BACKEND, APP "/bin/mtproto-proxy");
+  bool relay = changed(UNIT RELAY) || changed(CONFIG) || changed(PROFILES) ||
+               !running_image(RELAY, APP "/bin/tproxy-server");
+  if (backend) manage(BACKEND, "restart", false);
+  if (relay) manage(RELAY, "restart", false);
+  ready();
+  verify_images();
+  if (exists(ETC "/dashboard.json") && active(DASH)) {
+    if (changed(UNIT DASH) || changed(ETC "/dashboard.json") ||
+        changed(APP "/stats/index.html") || changed(APP "/stats/dashboard.js") ||
+        changed(APP "/stats/dashboard.css") || !running_image(DASH, APP "/bin/mtproxy-stats"))
+      manage(DASH, "restart", false);
+    dashboard_ready(ETC);
+    require(running_image(DASH, APP "/bin/mtproxy-stats"), "Dashboard image mismatch.");
+  }
+}
+#define WORKERS_BEGIN "    # BEGIN MTProxy relay workers\n"
+#define WORKERS_END "    # END MTProxy relay workers\n"
+
+static int worker_count(Json *cfg) {
+  Json *value = get(cfg, "workers");
+  if (!value) return 1;
+  require(json_object_is_type(value, json_type_int), "Invalid relay worker count.");
+  int64_t count = json_object_get_int64(value);
+  require(count >= 1 && count <= MAX_RELAY_WORKERS, "Invalid relay worker count.");
+  return (int)count;
+}
+
+static void cluster_config(Json *cfg) {
+  if (opt.workers) json_object_object_add(cfg, "workers", json_object_new_int(opt.workers));
+  if (opt.worker_port) json_object_object_add(cfg, "worker_port", json_object_new_int(opt.worker_port));
+  if (opt.max_sessions) json_object_object_add(cfg, "max_sessions", json_object_new_int(opt.max_sessions));
+  if (opt.backend_port_start >= 0) {
+    if (opt.backend_port_start) {
+      json_object_object_add(cfg, "backend_port_start", json_object_new_int(opt.backend_port_start));
+      json_object_object_add(cfg, "backend_base", json_object_new_int(opt.ports[2]));
+    } else {
+      json_object_object_del(cfg, "backend_port_start");
+      json_object_object_del(cfg, "backend_base");
+    }
+  }
+}
+
+static const char *worker_routes(Json *cfg) {
+  int count = worker_count(cfg);
+  if (count == 1) return "";
+  int first = get(cfg, "worker_port") ? json_object_get_int(get(cfg, "worker_port")) : DEFAULT_WORKER_PORT;
+  const char *bridge = "    @mtproxy_bridge query bridge=*\n"
+                       "    handle @mtproxy_bridge {\n"
+                       "        reverse_proxy";
+  int version = caddy_version();
+  const char *delay = version >= 208 ? "            stream_close_delay 5m\n" : "";
+  const char *routes = WORKERS_BEGIN;
+  for (int i = 0; i < count; ++i) {
+    int port = i ? first + i - 1 : opt.ports[0];
+    routes = fmt("%s    handle_path " WORKER_PREFIX "%d/* {\n"
+                 "        reverse_proxy 127.0.0.1:%d {\n"
+                 "%s"
+                 "            transport http {\n"
+                 "                response_header_timeout 40s\n"
+                 "            }\n"
+                 "        }\n"
+                 "    }\n", routes, i, port, delay);
+    bridge = fmt("%s 127.0.0.1:%d", bridge, port);
+  }
+  return fmt("%s%s {\n"
+             "            lb_policy round_robin\n"
+             "            lb_try_duration 1s\n"
+             "            fail_duration 5s\n"
+             "            transport http {\n"
+             "                dial_timeout 500ms\n"
+             "                response_header_timeout 40s\n"
+             "            }\n"
+             "        }\n"
+             "    }\n" WORKERS_END, routes, bridge);
+}
+
+static void update_worker_routes(Json *cfg) {
+  char *text = read_text(FRAGMENT);
+  char *start = strstr(text, WORKERS_BEGIN);
+  if (start) {
+    char *end = strstr(start + strlen(WORKERS_BEGIN), WORKERS_END);
+    require(end && !strstr(end, WORKERS_BEGIN), "Incomplete Caddy worker routes.");
+    memmove(start, end + strlen(WORKERS_END), strlen(end + strlen(WORKERS_END)) + 1);
+  } else if (worker_count(cfg) == 1) {
+    return;
+  }
+  char *anchor = fmt("    reverse_proxy 127.0.0.1:%d {\n", opt.ports[0]);
+  // Match complete lines. Worker and dashboard handlers also use reverse_proxy.
+  char *pos = strstr(text, fmt("\n%s", anchor));
+  require(pos && !strstr(pos + 1, fmt("\n%s", anchor)), "Expected one managed Caddy relay block.");
+  ++pos;
+  write_text(FRAGMENT, fmt("%.*s%s%s", (int)(pos - text), text, worker_routes(cfg), pos), 0);
+}
+
 static void install(void) {
   fresh_paths();
   build_lock();
@@ -358,16 +494,20 @@ static void install(void) {
   setstr(cfg, "admin_listen", address(opt.ports[1]));
   setstr(cfg, "token_key_file", "/run/credentials/" RELAY "/token.key");
   setstr(cfg, "profiles_file", "/run/credentials/" RELAY "/profiles.json");
+  cluster_config(cfg);
   site(cfg, true);
   char *key = random_key(16);
   unsigned char token[32];
   require(RAND_bytes(token, 32) == 1, "Cannot generate token key.");
   put(ETC "/token.key", token, 32, 0400);
   write_text(ETC "/client-secret", fmt("%s\n", key), 0400);
+  int backend_start = json_object_get_int(get(cfg, "backend_port_start"));
   write_text(ENV,
-             fmt("WEB_BACKEND_PORT=%d\nWEB_STATS_PORT=%d\nWEB_NAT_INFO=%s\nWEB_PROXY_TAG=%s\n", opt.ports[2],
-                 stats_port, opt.nat ? opt.nat : "", opt.tag ? opt.tag : ""),
-             0644);
+             fmt("WEB_BACKEND_PORT=%d\nWEB_STATS_PORT=%d\nWEB_NAT_INFO=%s\nWEB_PROXY_TAG=%s\n"
+                 "WEB_BACKEND_WORKERS=%d\nWEB_BACKEND_PORT_START=%d\nWEB_BACKEND_PORT_COUNT=%d\n",
+                 opt.ports[2], stats_port, opt.nat ? opt.nat : "", opt.tag ? opt.tag : "",
+                 opt.backend_workers < 0 ? 0 : opt.backend_workers,
+                 backend_start, backend_start ? worker_count(cfg) - 1 : 0), 0644);
   Json *profiles = json_object_new_object(), *list = json_object_new_array(),
        *plain = json_object_new_object();
   json_object_object_add(profiles, "profiles", list);
@@ -383,9 +523,9 @@ static void install(void) {
   write_text(
       FRAGMENT,
       fmt("%s {\n    encode zstd gzip\n    header {\n        -Via\n"
-          "        Strict-Transport-Security \"max-age=31536000\"\n    }\n    reverse_proxy 127.0.0.1:%d {\n"
+          "        Strict-Transport-Security \"max-age=31536000\"\n    }\n%s    reverse_proxy 127.0.0.1:%d {\n"
           "        transport http {\n            response_header_timeout 40s\n        }\n    }\n}\n",
-          opt.domain, opt.ports[0]),
+          opt.domain, worker_routes(cfg), opt.ports[0]),
       0644);
   write_text(ETC "/Caddyfile.before", original, 0600);
   for (int i = 0; units[i]; i++)
@@ -399,6 +539,7 @@ static void install(void) {
   manage(BACKEND, "start", true);
   manage(RELAY, "start", true);
   ready();
+  verify_images();
   require(same(read_text(opt.live), original), "Caddyfile changed during installation.");
   write_text(opt.live, updated, 0);
   reload_caddy();
@@ -430,6 +571,7 @@ static void upgrade(void) {
   opt.ports[0] = local_port(field(cfg, "listen"));
   opt.ports[1] = local_port(field(cfg, "admin_listen"));
   opt.ports[2] = port_number(setting("WEB_BACKEND_PORT"));
+  bool scaling = opt.workers || opt.worker_port || opt.backend_workers >= 0 || opt.backend_port_start >= 0;
   if (get(cfg, "public_upstream")) {
     const char *origin = field(cfg, "public_upstream");
     if (!strncmp(origin, "http://127.0.0.1:", 17))
@@ -438,14 +580,13 @@ static void upgrade(void) {
   char *old = setting("WEB_STATS_PORT");
   int port = choose_port(old && *old ? port_number(old) : 0);
   profiles_update(profiles, port);
-  if (opt.max_sessions)
-    json_object_object_add(cfg, "max_sessions", json_object_new_int(opt.max_sessions));
+  cluster_config(cfg);
   if (opt.theme)
     site(cfg, false);
   validate_pair(CURRENT, fmt("%s/build/mtproto-proxy", source));
   validate_relay(cfg, profiles, fmt("%s/build/tproxy-server", source));
   bool dashboard = exists(ETC "/dashboard.json");
-  bool standalone = exists(HTTP_ETC "/dashboard.json");
+
   if (dashboard) {
     Json *settings = json(ETC "/dashboard.json");
     require(json_object_get_int(get(settings, "native_port")) != port,
@@ -458,35 +599,32 @@ static void upgrade(void) {
   programs_install();
   write_text(CURRENT "/bundle", bundle(CURRENT), 0400);
   write_text(PROFILES, encode(profiles), 0400);
-  if (opt.theme || opt.max_sessions)
+  if (opt.theme || opt.max_sessions || scaling)
     write_text(CONFIG, encode(cfg), 0);
+  if (opt.backend_workers >= 0)
+    update_setting("WEB_BACKEND_WORKERS", fmt("%d", opt.backend_workers));
+  if (opt.backend_port_start >= 0 || get(cfg, "backend_port_start")) {
+    int first = json_object_get_int(get(cfg, "backend_port_start"));
+    update_setting("WEB_BACKEND_PORT_START", fmt("%d", first));
+    update_setting("WEB_BACKEND_PORT_COUNT", fmt("%d", first ? worker_count(cfg) - 1 : 0));
+  }
+  if (scaling) {
+    update_worker_routes(cfg);
+    if (changed(FRAGMENT)) validate_caddy(opt.live);
+  }
   update_setting("WEB_STATS_PORT", fmt("%d", port));
   if (opt.tag)
     update_setting("WEB_PROXY_TAG", opt.tag);
   if (dashboard)
     dashboard_unit(DASH);
-  if (standalone) {
-    package_dashboard(HTTP_APP);
-    dashboard_unit(STANDALONE);
-  }
-  // The installed timer keeps its schedule and enabled state.
-  copy_file(fmt("%s/systemd/%s", source, BACKEND), UNIT BACKEND, 0644);
-  copy_file(fmt("%s/systemd/%s", source, REFRESH), UNIT REFRESH, 0644);
-  reload_units();
-  manage(BACKEND, "restart", false);
-  manage(RELAY, "restart", false);
-  ready();
-  if (dashboard && active(DASH)) {
-    manage(DASH, "restart", false);
-    dashboard_ready(ETC);
-  }
-  if (standalone && active(STANDALONE)) {
-    manage(STANDALONE, "restart", false);
-    dashboard_ready(HTTP_ETC);
-  }
-  remove_file(APP "/bin/webproxyctl.py");
-  remove_file(APP "/bin/dashboard_server.py");
-  info("Upgrade complete. Backend and relay ready. Refresh unit migrated.");
+  // Leave the native dashboard, operator timer schedule and Caddyfile intact.
+  for (int i = 0; units[i]; ++i)
+    if (!same(units[i], TIMER))
+      copy_file(fmt("%s/systemd/%s", source, units[i]), fmt(UNIT "%s", units[i]), 0644);
+  save_release();
+  activate();
+  if (changed(FRAGMENT)) reload_caddy();
+  info("WEB software verified.");
 }
 static char *mapping(void) {
   char *local = detect_ip(false);
@@ -531,19 +669,18 @@ static void start(void) {
     if (opt.nat || opt.ip)
       require(same(mapping(), setting("WEB_NAT_INFO") ?: ""), "The supplied NAT mapping differs.");
     check_ports();
-    if (opt.tag) {
-      if (exists(fmt("%s/run-backend.sh", source)))
-        copy_file(fmt("%s/run-backend.sh", source), APP "/bin/run-backend.sh", 0755);
-      update_setting("WEB_PROXY_TAG", opt.tag);
-    }
     manage("caddy.service", "start", false);
-    manage(BACKEND, opt.tag ? "restart" : "start", false);
-    manage(RELAY, "start", false);
+    // A repeat start verifies the requested options but preserves all profiles.
+    opt.theme = opt.carrier = NULL;
+    if (!same(source, APP)) upgrade();
+    else {
+      if (opt.tag) update_setting("WEB_PROXY_TAG", opt.tag);
+      activate();
+    }
     manage(TIMER, "start", false);
-    ready();
   }
-  commit();
   https(json(CONFIG), opt.wait);
+  commit();
 }
 void web(void) {
   if (same(opt.action, "refresh") || same(opt.action, "rollback"))
@@ -552,6 +689,13 @@ void web(void) {
     links(same(opt.mode, "dd"));
   else if (same(opt.action, "upgrade"))
     upgrade();
+  else if (same(opt.action, "rollback-software")) {
+    restore_release();
+    if (changed(FRAGMENT)) validate_caddy(opt.live);
+    activate();
+    if (changed(FRAGMENT)) reload_caddy();
+    info("Previous WEB software restored.");
+  }
   else if (same(opt.action, "carrier")) {
     private_file(PROFILES);
     Json *profiles = json(PROFILES);
@@ -563,6 +707,7 @@ void web(void) {
     info(fmt("Carrier set to %s", opt.carrier));
   } else if (same(opt.action, "check")) {
     ready();
+    if (!geteuid()) verify_images();
     info("Relay, backend and upstream RPC are ready.");
     if (opt.ws_check) {
       require(geteuid() == 0, "Use sudo to check the private WEB profile.");
@@ -580,8 +725,7 @@ void web(void) {
     }
     if (opt.public_check)
       https(json(CONFIG), 10);
-    if (geteuid() == 0)
-      show_dashboard(NULL);
+    // Dashboard URLs are credentials. Only print them on an explicit link request.
   } else {
     if (same(opt.action, "install"))
       install();

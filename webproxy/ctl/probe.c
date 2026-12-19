@@ -118,7 +118,7 @@ static bool transfer(CURL *c, void *data, size_t size, bool send_data, long long
   return true;
 }
 
-static bool upgrade(CURL *c, const char *host, const char *token) {
+static bool upgrade(CURL *c, const char *host, const char *base, const char *token) {
   unsigned char random[28], key[25], digest[20], accept[29];
   if (RAND_bytes(random, sizeof(random)) != 1) return false;
   EVP_EncodeBlock(key, random, 16);
@@ -126,10 +126,10 @@ static bool upgrade(CURL *c, const char *host, const char *token) {
   SHA1((unsigned char *)challenge, strlen(challenge), digest);
   EVP_EncodeBlock(accept, digest, 20);
   char *protocol = fmt("tproxy-v1.%s", token);
-  char *req = fmt("GET /api/v1/ws HTTP/1.1\r\nHost: %s\r\nOrigin: https://%s\r\n"
+  char *req = fmt("GET %sapi/v1/ws HTTP/1.1\r\nHost: %s\r\nOrigin: https://%s\r\n"
                   "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
                   "User-Agent: MTProxy-WEB/check\r\nSec-WebSocket-Key: %s\r\n"
-                  "Sec-WebSocket-Protocol: %s\r\n\r\n", host,host,key,protocol);
+                  "Sec-WebSocket-Protocol: %s\r\n\r\n", base,host,host,key,protocol);
   curl_easy_setopt(c, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
   curl_easy_setopt(c, CURLOPT_CONNECT_ONLY, 1L);
   CURLcode code = curl_easy_perform(c);
@@ -178,7 +178,6 @@ void ws_check(const char *host, const char *secret, bool local) {
   base64url(digest, sizeof(digest), capability);
   struct curl_slist *resolve = local ? curl_slist_append(NULL,fmt("%s:443:127.0.0.1",host)) : NULL;
   require(!local || resolve, "Cannot select loopback.");
-  char *url = fmt("https://%s/api/v1/session", host);
   struct response r;
   long status = request(fmt("https://%s/?bridge=%s",host,capability),resolve,NULL,false,&r);
   info(fmt("%s bridge HTTP %ld, CF-Ray %s",local ? "Loopback TLS" : "Public", status,
@@ -188,6 +187,21 @@ void ws_check(const char *host, const char *secret, bool local) {
   require(status == 200 && value, "No relay bridge. Check the website response, profile and cache.");
   value += strlen(marker);
   require(valid_token(value) && value[43] == '"', "Invalid bridge bootstrap.");
+  const char *marker_base = fmt("const relayBase=\"https://%s", host);
+  const char *base = strstr(r.body, marker_base);
+  require(base, "Missing relay bridge base.");
+  base += strlen(marker_base);
+  const char *end = strchr(base, '"');
+  const size_t prefix = sizeof(WORKER_PREFIX) - 1;
+  if (end && (size_t)(end - base) > prefix && !strncmp(base, WORKER_PREFIX, prefix)) {
+    size_t n = strspn(base + prefix, "0123456789");
+    require(n > 0 && n <= 2 && base + prefix + n + 1 == end && end[-1] == '/',
+            "Invalid relay worker path.");
+  } else {
+    require(end == base + 1 && *base == '/', "Invalid relay bridge base.");
+  }
+  base = fmt("%.*s", (int)(end - base), base);
+  char *url = fmt("https://%s%sapi/v1/session", host, base);
   char boot[44];
   memcpy(boot, value, 43);
   boot[43] = 0;
@@ -198,8 +212,8 @@ void ws_check(const char *host, const char *secret, bool local) {
   memcpy(token,r.token,44);
   bool ok = false;
   if (r.websocket && r.used == 8 && !memcmp(r.body,"\x11\0\0\0\0\0\0\0",8)) {
-    CURL *c = setup(fmt("https://%s/api/v1/ws",host), resolve);
-    ok = upgrade(c,host,token);
+    CURL *c = setup(fmt("https://%s%sapi/v1/ws",host,base), resolve);
+    ok = upgrade(c,host,base,token);
     curl_easy_cleanup(c);
   }
   long cleanup = request(url, resolve, token, true, &r);

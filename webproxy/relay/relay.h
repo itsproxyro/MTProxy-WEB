@@ -8,7 +8,11 @@
 #include <openssl/evp.h>
 #include "vendor/mongoose.h"
 #include "secret.h"
+#include "workers.h"
 
+#if MG_MAX_HTTP_HEADERS < 16 || MG_MAX_HTTP_HEADERS > 256
+#error "Choose HTTP_HEADERS between 16 and 256"
+#endif
 #define TOKEN_LEN 43
 #define KEY_LEN 32
 #define HOST_LEN 253
@@ -16,18 +20,19 @@
 #define ADDRESS_LEN 80
 #define PROFILE_MAX 32
 #define DEFAULT_MAX_SESSIONS 128
-#define MAX_SESSION_LIMIT 1024
 #define STREAMS_MAX 128
 #define STREAMS_GLOBAL_MAX 4096
 #define CLOSED_STREAMS_MAX 4096
-#define BOOTSTRAPS_MAX (4 * MAX_SESSION_LIMIT)
-#define PEERS_MAX (3 * MAX_SESSION_LIMIT)
+#define BOOTSTRAP_BUCKETS (8 * MAX_SESSION_LIMIT)
+#define SESSION_BUCKETS (2 * MAX_SESSION_LIMIT)
 #define ADMIN_PEERS_MAX 32
 #define WS_SEND_HIGH (256 * 1024)
 #define WS_DRAIN_MS 5000
 #define WS_ATTACH_MS 30000
 #define STREAM_RECORDS_MAX (STREAMS_GLOBAL_MAX * 2)
+#ifndef HEADER_MAX
 #define HEADER_MAX (16 * 1024)
+#endif
 #define BATCH_MAX (2 * 1024 * 1024)
 #define FRAME_MAX (1024 * 1024)
 #define FRAME_COUNT_MAX 4096
@@ -64,26 +69,37 @@ struct config {
   EVP_CIPHER_CTX *filter;
   struct profile profiles[PROFILE_MAX];
   size_t profile_count, max_sessions;
+  size_t workers, worker_port, backend_base, backend_port_start;
 };
 
 struct bootstrap {
+  struct bootstrap *hash_next;
   char token[TOKEN_LEN + 1];
   struct profile *profile;
   struct session *session;
   uint64_t until;
-  bool consumed;
+  bool consumed, reported;
 };
 
 struct readiness_probe {
   struct mg_connection *connection;
   const struct profile *profile;
   uint64_t next_at, deadline, ready_until;
+  size_t source;
 };
+
+struct worker_report;
 
 struct relay {
   struct mg_mgr mgr;
   struct config config;
-  struct bootstrap bootstraps[BOOTSTRAPS_MAX];
+  struct bootstrap *bootstraps;
+  struct bootstrap *bootstrap_index[BOOTSTRAP_BUCKETS];
+  struct session *session_index[SESSION_BUCKETS];
+  size_t bootstrap_cursor, bootstrap_capacity, peer_limit, worker_id;
+  uint64_t bootstrap_retry;
+  struct worker_report *reports;
+  uint64_t *retired_metrics, worker_restarts;
   struct readiness_probe probes[PROFILE_MAX];
   struct session *sessions;
   struct mg_connection *listener;
@@ -95,6 +111,13 @@ struct relay {
   uint64_t sessions_created, sessions_closed, streams_opened, streams_rejected;
   uint64_t bridge_issued, bootstrap_full, session_full, headers_over_30;
   uint64_t ws_upgrades, ws_rejected, ws_timeouts, ws_disconnected;
+  uint64_t accepted, http_requests, parser_rejected, header_limit;
+  uint64_t body_limit, http_incomplete, http_timeouts, bridge_attempts;
+  uint64_t bridge_shape, bridge_mismatch, host_rejected, token_invalid;
+  uint64_t token_inactive, hello_rejected, cookie_rejected, backend_unready;
+  uint64_t js_missing, js_timeout, js_error, ws_bad_headers;
+  uint64_t ws_bad_session, ws_busy, ws_protocol_error, ws_close_received;
+  uint64_t session_expired;
   uint64_t bytes_up, bytes_down, tock;
 };
 
@@ -107,7 +130,7 @@ struct flow {
 
 struct session {
   struct relay *relay;
-  struct session *next;
+  struct session *next, *hash_next;
   struct profile *profile;
   struct bootstrap *bootstrap;
   size_t ws_waiting;
@@ -116,8 +139,8 @@ struct session {
   char token[TOKEN_LEN + 1];
   uint64_t activity;
   size_t buffered, live_count, stream_records;
-  uint32_t closed_ids[CLOSED_STREAMS_MAX];
-  size_t closed_head, closed_count;
+  uint32_t *closed_ids;
+  size_t closed_head, closed_count, closed_capacity;
   bool closing;
 };
 
@@ -140,6 +163,7 @@ struct peer {
   struct flow *flow;
   struct mg_iobuf ws_wait;
   uint64_t until, ping_at, last_ws, ws_wait_until, ws_retry_at, drain_until;
+  bool received, headers_seen, completed, rejected;
   bool admin, web_socket, upgrading, tunnel, origin_replied;
 };
 
@@ -159,6 +183,7 @@ struct bootstrap *find_bootstrap(struct relay *relay, struct mg_str token);
 struct session *find_session(struct relay *relay, struct mg_str token);
 struct session *create_session(struct relay *relay, struct bootstrap *bootstrap);
 void close_session(struct session *session);
+bool closed_id(const struct session *session, uint32_t id);
 struct stream *find_stream(struct session *session, uint32_t id);
 struct stream *new_stream(struct session *session, uint32_t id);
 void close_stream(struct stream *stream, bool notify);

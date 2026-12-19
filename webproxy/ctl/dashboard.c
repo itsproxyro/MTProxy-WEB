@@ -88,13 +88,6 @@ void dashboard_ready(const char *etc) {
   } while (time(NULL) < end);
   fail("The dashboard did not return the expected page and source data.");
 }
-static int caddy_version(void) {
-  char *s = output("caddy", "version");
-  int a = 0, b = 0;
-  if (*s == 'v')
-    s++;
-  return sscanf(s, "%d.%d", &a, &b) == 2 ? a * 100 + b : 0;
-}
 static void strip_block(char *text, const char *label) {
   char *start = fmt("# BEGIN MTProxy dashboard%s\n", label);
   char *stop = fmt("# END MTProxy dashboard%s", label);
@@ -114,9 +107,10 @@ static void route(int relay_port, int dashboard, const char *ip, int version) {
   char *text = read_text(FRAGMENT);
   strip_block(text, " IP");
   strip_block(text, "");
-  char *anchor = fmt("    reverse_proxy 127.0.0.1:%d {\n", relay_port), *block = strstr(text, anchor);
+  char *anchor = fmt("\n    reverse_proxy 127.0.0.1:%d {\n", relay_port), *block = strstr(text, anchor);
   require(block && !strstr(block + 1, anchor) && !strstr(text, "# BEGIN MTProxy dashboard"),
           "Expected one managed relay block in the Caddy fragment.");
+  ++block;
   char *handler = fmt("    @mtproxy_stats path /stats /stats/*\n    %s @mtproxy_stats\n"
                       "    handle @mtproxy_stats {\n        reverse_proxy 127.0.0.1:%d\n    }\n",
                       version >= 208 ? "log_skip" : "skip_log", dashboard);

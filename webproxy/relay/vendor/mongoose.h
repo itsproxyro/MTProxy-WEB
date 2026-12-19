@@ -21,6 +21,9 @@
 #define MONGOOSE_H
 
 #define MG_VERSION "7.24"
+#ifndef MG_WS_MESSAGE_LIMIT
+#define MG_WS_MESSAGE_LIMIT (2UL * 1024UL * 1024UL)
+#endif
 
 // IMPORTANT:
 // Before implementing any functionality, pull this file and use it as a guide:

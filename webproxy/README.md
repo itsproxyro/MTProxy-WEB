@@ -2,6 +2,8 @@
 
 Caddy terminates HTTPS on a dedicated hostname. The C relay forwards logical streams to a separate MTProxy backend on loopback. Existing native proxy instances and `tg://proxy` URLs can continue using their existing listeners. Keep client links, dashboard URLs and configuration backups private.
 
+See [validation and deployment checks](VALIDATION.md) for test results, limitations and device diagnostics.
+
 ## Start WEB
 
 Use Debian or Ubuntu amd64 with systemd, APT and a local filesystem that supports atomic directory exchange. The server needs access to Telegram, package repositories and its certificate authority. Point the hostname's A record directly at your public IPv4. Any AAAA record must reach the same server. Reserve TCP 80 and 443 for Caddy. If a native listener already occupies port 443, use a separate host or move that listener and update its links.
@@ -16,7 +18,46 @@ On first start the command checks DNS, detects NAT, prepares dependencies, build
 
 The bundled sites are `stillwater`, `formline`, `signal-room` and `privacy`. If you omit `--theme` a theme is selected at random on first start. All assets are local. See [sites and credits](sites/README.md).
 
-Rerun start without overrides to start an existing deployment or retry a certificate check. The installed hostname, site, settings and secrets are retained.
+## Multiple WEB workers
+
+Start with the default single relay on small hosts. The following example configures 40 relay workers, up to 3,000 sessions per relay worker and 12 workers for the dedicated WEB backend. Treat those as configuration limits. Validate them under your workload before promoting the deployment.
+
+```bash
+sudo bash webproxy/start.sh webproxy.example.com --theme privacy --enable-dd \
+  --carrier websocket --workers 40 --max-sessions 3000 \
+  --backend-workers 12 --backend-port-start 18300
+```
+
+For an existing deployment, build the updated checkout and use its controller. Leave out `--carrier` to preserve the current carrier. Moving to this layout restarts the WEB relay and backend. Clients on the existing WEB relay reconnect. Test on a separate host before scheduling that restart for a busy deployment.
+
+```bash
+bash webproxy/build.sh
+sudo ./webproxy/build/webproxyctl upgrade --enable-dd --carrier websocket \
+  --workers 40 --max-sessions 3000 --backend-workers 12 --backend-port-start 18300
+```
+
+| Option | Scope |
+| --- | --- |
+| `--workers N` | One to 64 relay workers. One is the default. |
+| `--worker-port PORT` | Loopback port of the first additional worker. Defaults to `18200`. With 40 workers and the default ports, the relay uses `18180` and `18200–18238`. |
+| `--max-sessions N` | Per-relay-worker ceiling from one to 4,096. Defaults to 128. |
+| `--backend-workers N` | Zero to 32 workers in the dedicated loopback MTProxy backend. Zero uses the original 4,096-connection limit on a single process. A positive value sets a 16,384-connection limit per backend worker. |
+| `--backend-port-start PORT` | First additional WEB backend listener. Set this to `0` for one backend port. In the example the backend uses `12398` and `18300–18338` to spread loopback connections across destination ports. |
+
+Caddy distributes initial bridge requests and routes each bridge's API and WebSocket connections back to its relay worker. A worker owns its sessions for their lifetime. Worker crashes and stalled event loops are handled independently with bounded restart backoff. Sessions owned by the affected worker reconnect. `/readyz` responds when a worker can accept sessions. Loopback `/metrics` includes aggregate gauges, ready worker count and restart count. `bash webproxy/webproxy-check.sh` shows the relay processes and collects a metrics sample. Use `--caddyfile` and `--caddy-admin` on upgrade or rollback if your installation uses different Caddy paths or addresses.
+
+### Cloudflare with dd
+
+On a fresh install keep the hostname's A record **DNS only** until `start.sh` verifies HTTPS and Caddy has a valid origin certificate. Then set the record to **Proxied**. Set SSL/TLS to **Full (strict)** and keep **WebSockets** enabled. On an existing installation with a valid origin certificate, the upgrade can run with the record already proxied. Keep cache overrides and JavaScript rewriting off for bridge responses and for `/.mtproxy-web/*` carrier paths. Keep the carrier paths on the same public hostname as the bridge.
+
+```bash
+sudo /opt/mtproxy-web/bin/webproxyctl check --websocket --secret-mode dd
+sudo /opt/mtproxy-web/bin/webproxyctl link --secret-mode dd
+```
+
+The WebSocket probe should report `CF-Ray present` and `WebSocket HTTP 101`. It tests a session and transport ping/pong. Open the printed link in a WEB-capable Telegram client to verify actual Telegram traffic.
+
+Rerun start from a trusted checkout to build, upgrade an existing deployment and retry the certificate check. Changed services may restart. The installed hostname, site, settings and secrets are retained.
 
 ```bash
 sudo bash webproxy/start.sh webproxy.example.com
@@ -53,15 +94,22 @@ Use the updated checkout, including its new controller and systemd templates. Ke
 sudo apt-get update
 sudo apt-get install -y build-essential git curl ca-certificates openssl libssl-dev zlib1g-dev libsqlite3-dev libjson-c-dev libcurl4-openssl-dev
 bash webproxy/build.sh
-sudo ./webproxy/build/webproxyctl upgrade --enable-dd
+sudo ./webproxy/build/webproxyctl upgrade
 sudo systemctl cat mtproxy-web-refresh.service
 sudo systemctl status mtproxy-web-refresh.timer --no-pager
 sudo /opt/mtproxy-web/bin/webproxyctl check --public
 ```
 
-Omit `--enable-dd` to keep the existing set of profiles. Upgrades retain the plain key, token key, dashboard keys, SQLite history, ports, NAT mapping, sponsor tag, selected site and Caddy configuration. Optional changes are `--theme NAME`, `--stats-port PORT`, `--proxy-tag TAG` and `--clear-proxy-tag`. Use `-P TAG` on start to set a sponsor tag. The launcher passes `WEB_PROXY_TAG` to the WEB backend with `-P`.
+Use `--enable-dd` to add a dd profile. Upgrades retain existing credentials and settings by default. The worker options update the managed Caddy routes when the relay pool changes. Optional changes include `--theme NAME`, `--stats-port PORT`, `--carrier MODE`, `--proxy-tag TAG` and `--clear-proxy-tag`. Use `-P TAG` on start to set a sponsor tag. The launcher passes `WEB_PROXY_TAG` to the WEB backend with `-P`.
 
-Upgrade installs the compiled controller, migrates the backend credentials and replaces the installed refresh service. The original timer retains its schedule. Its service now runs `/opt/mtproxy-web/bin/webproxyctl refresh`. The controller validates staged settings, restarts the services and checks readiness. WEB clients reconnect. Existing dashboard services use `mtproxy-stats` directly. On a handled failure the controller restores the prior files and service states. Keep an independent backup for machine failure or a forced kill during software upgrade.
+Upgrade installs the compiled controller, migrates the backend credentials and replaces the installed refresh service. The original timer retains its schedule. Its service now runs `/opt/mtproxy-web/bin/webproxyctl refresh`. The controller validates staged settings, restarts affected services and verifies readiness and running executables. A relay restart disconnects clients. Existing dashboard services use `mtproxy-stats` directly. On a handled failure the controller restores the prior files and service states. Keep an independent backup for machine failure or a forced kill during software upgrade.
+
+To restore the last changed software release, use the new checkout after upgrading. The controller verifies the saved files and refuses to overwrite later edits to those files. The command consumes the saved release. It does not restore SQLite history or a Telegram credential refresh.
+
+```bash
+sudo ./webproxy/build/webproxyctl rollback-software
+sudo /opt/mtproxy-web/bin/webproxyctl check --public
+```
 
 ## Links and readiness
 
@@ -123,13 +171,13 @@ sudo /opt/mtproxy-web/bin/webproxyctl carrier https-lanes
 sudo /opt/mtproxy-web/bin/webproxyctl carrier https
 ```
 
-The optional `max_sessions` setting in `/etc/mtproxy-web/relay.json` defaults to 128 and accepts 1 through 1024. Restart the relay after editing. At the limit, new sessions receive HTTP 503 with `Retry-After: 1`. The relay allows 128 streams per session, 4096 streams globally and 3072 public HTTP or WebSocket peers plus 32 separate admin connections. Each stream uses one backend TCP socket. An HTTP origin can use additional sockets. The relay unit reserves 16,384 descriptors. Accounted carrier buffers are limited to 32 MiB per session and 512 MiB globally. Monitor `tproxy_sessions_active`, `tproxy_streams_active` and `tproxy_buffered_bytes` before raising limits.
+`max_sessions` defaults to 128 and is set per relay worker. At the limit, new sessions receive HTTP 503 with `Retry-After: 1`. Each worker allows 128 streams per session, 4,096 live streams and up to 3,072 public HTTP or WebSocket peers or three times its session limit, whichever is greater. Each stream uses one backend TCP socket. An HTTP origin can use additional sockets. The relay unit reserves 32,768 descriptors per process. Accounted carrier buffers are limited to 32 MiB per session and 512 MiB per worker. Monitor `tproxy_sessions_active`, `tproxy_streams_active` and `tproxy_buffered_bytes` before raising limits.
 
 ## Testing a multiplexed WebSocket deployment
 
 For an existing installation, keep the same carrier and credentials. To set a
 session limit during upgrade, use the newly built controller. Back up the
-installation before upgrading. The WEB services restart and users reconnect.
+installation before upgrading. A change to the session limit restarts the relay and disconnects users.
 Omit the option to preserve the current limit.
 
 ```bash
@@ -160,7 +208,7 @@ Review Cloudflare events for the initial requests if only the public check fails
 Keep raw logs, bridge URLs and session headers private.
 
 A session represents a client transport. Multiple logical streams share it.
-Watch stream usage as well as sessions. The backend has a 4096 connection cap.
+Watch stream usage as well as sessions. The original single-process WEB backend has a 4,096 connection cap.
 Leave reserve for bursts. A single WebSocket loss still requires the affected
 client to reconnect. The relay never replays previously sent WebSocket messages.
 

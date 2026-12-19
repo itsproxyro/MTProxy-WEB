@@ -35,8 +35,24 @@ if [[ -n ${WEB_STATS_PORT:-} ]]; then
     stats_args=(-p "$WEB_STATS_PORT" --http-stats)
 fi
 
+listen_ports=$backend_port
+first=${WEB_BACKEND_PORT_START:-0}
+count=${WEB_BACKEND_PORT_COUNT:-0}
+workers=${WEB_BACKEND_WORKERS:-0}
+[[ $first =~ ^(0|[1-9][0-9]{0,4})$ && $count =~ ^(0|[1-9][0-9]?)$ &&
+   $workers =~ ^(0|[1-9][0-9]?)$ ]]
+(( count <= 63 && workers <= 32 && (count == 0 || (first > 0 && first + count - 1 <= 65535)) ))
+for (( slot=0; slot<count; slot++ )); do
+    listen_ports+=,$((first + slot))
+done
+
+worker_args=(-C 4096)
+if (( workers > 0 )); then
+    worker_args=(-M "$workers" -C 16384)
+fi
+
 exec "$exec_binary" \
-    --client-listen-ipv4 127.0.0.1 -H "$backend_port" \
+    --client-listen-ipv4 127.0.0.1 -H "$listen_ports" \
     "${stats_args[@]}" \
-    -C 4096 -S "$proxy_secret" "${tag_args[@]}" "${nat_args[@]}" \
+    "${worker_args[@]}" -S "$proxy_secret" "${tag_args[@]}" "${nat_args[@]}" \
     --aes-pwd "$routes/proxy-secret" "$routes/proxy-multi.conf"

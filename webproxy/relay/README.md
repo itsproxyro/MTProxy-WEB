@@ -26,14 +26,40 @@ sudo bash webproxy/webproxy-check.sh 30
 ```
 
 The check prints no request values, user addresses, URLs or credentials. Journal
-matches are approximate. Caddy may log multiple hostnames and the original relay
-may buffer output. An empty journal count cannot prove that the request succeeded.
+matches are approximate. The Caddy journal can cover other sites or omit requests. Only matching 400, 403, 429, 502, 503 and 504 entries are counted. An empty journal count cannot prove that the request succeeded.
 
 | Counter change | Meaning |
 | --- | --- |
+| accepted | Public listener sockets admitted. Caddy may reuse one for many requests. |
+| http_requests | Complete HTTP messages dispatched on that listener, including public pages. |
+| parser_rejected | Mongoose errors before a completed HTTP request, including transport errors. |
+| header_limit | Request head exceeds the 16 KiB byte budget. Excess header count can instead fail in the parser. |
+| body_limit | Body exceeds the receive budget or authenticated bootstrap body exceeds 64 bytes. |
+| http_incomplete | Connection closed with an incomplete request after receiving bytes. |
+| http_timeouts | Pre-completion HTTP timeouts. May overlap incomplete requests. |
+| bridge_attempts | Parsed queries containing literal `bridge=`, including unrelated matches. |
+| bridge_shape | Such a query failed method, path or exact query shape checks. |
+| bridge_mismatch | Correct shape but no enabled profile matched the supplied value. |
+| host_rejected | A recognized credential or bridge lacked a single matching Host. |
+| token_invalid | Credential-like API requests with no recognized token. This can include public traffic. |
+| token_inactive | Recognized token without applicable live state. Expiry, cleanup and reuse can look alike. |
+| hello_rejected | Session request with unacceptable method, token kind, media type or HELLO bytes. |
+| cookie_rejected | Recognized HTTP API request excluded by Cookie. |
+| backend_unready | New session deferred while the configured backend readiness check failed. |
+| js_missing | Native fragment present but injected interface unavailable. |
+| js_timeout | No opening handshake four seconds after port attachment. |
+| js_error | Bridge reported a script error before a session was established. |
+| ws_bad_headers | WebSocket request failed handshake header checks. |
+| ws_bad_session | Missing session, wrong carrier or incompatible lane selection. |
+| ws_busy | Socket already attached or lane identifier unavailable. |
+| ws_protocol_error | Mongoose error on a WebSocket, including transport failures. |
+| ws_close_received | Close control frame received while attached. |
+| session_expired | Session reached its 120-second inactivity limit. |
+| sessions_closed | Sessions marked closed, including timeouts and explicit closure. |
+| streams_rejected | Stream record allocation or admission refused. |
 | bridge_issued | A request matched a profile and the relay allocated a bootstrap token. |
-| headers_over_30 | A recognized relay request had 31–64 headers. Older builds would reject that count. |
-| bootstrap_full | All 4096 bootstrap slots were occupied. Unused tokens expire after two minutes. |
+| headers_over_30 | A recognized relay request had more than 30 headers. |
+| bootstrap_full | All bootstrap slots on a worker were occupied. Each worker has at least 4,096 slots or four per allowed session, whichever is greater. Unused tokens expire after two minutes. |
 | session_full | A new session hit the configured concurrent limit. Each retry can increment this count. |
 | sessions_created | The relay accepted a new HELLO. |
 | ws_upgrades | The relay accepted the WebSocket upgrade. This does not confirm delivery to the device. |
@@ -42,7 +68,7 @@ may buffer output. An empty journal count cannot prove that the request succeede
 | ws_rejected | A WebSocket message failed validation or exceeded flow-control limits. |
 | peers_full | The public connection budget was exhausted. |
 | ws_handshake_rejected | A recognized WebSocket upgrade request was refused. |
-| ws_attach_timeouts | A multiplexed session received no upgrade within 30 seconds. |
+| ws_attach_timeouts | A multiplexed session received no upgrade within 30 seconds or an attached lane timed out waiting for OPEN. |
 | ws_pauses | A WebSocket message waited for backend write capacity. |
 | ws_wait_timeouts | A blocked message exceeded the 30-second wait budget. |
 | ws_drain_timeouts | A closing WebSocket could not drain within five seconds. |
@@ -50,16 +76,16 @@ may buffer output. An empty journal count cannot prove that the request succeede
 | streams_opened | The relay initiated a TCP connection to the backend. |
 | bytes_up, bytes_down | Bytes written to the backend and queued from the backend, respectively. |
 
-The header count limit is 64. The 16 KiB request header size limit remains.
+Counters overlap. A JavaScript report is optional and untrusted. The relay accepts at most one fixed code per live, unused bootstrap. An absent report cannot confirm execution. No exception text is collected.
+
+The default header count limit is 64. Use `HTTP_HEADERS=96 bash webproxy/build.sh` to change it within 16–256 for all Mongoose callers. The 16 KiB request header size limit remains.
 Closing a session immediately retires its bootstrap. A duplicate HELLO for a
 live session can still return the original session within the token lifetime.
 
 ### Applying the relay update
 
 Back up local source changes. Overlay the files on the matching source checkout.
-Run these commands from its root for a standard systemd installation. The existing
-upgrade command restarts the WEB backend and relay and may restart dashboards.
-Active WEB users will reconnect. The carrier, tag and existing links are retained.
+Run these commands from its root for a standard systemd installation. The upgrade command restarts affected services. A relay restart disconnects active users. The carrier, tag and existing links are retained.
 
 ```bash
 bash webproxy/build.sh &&

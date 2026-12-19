@@ -196,6 +196,13 @@ void put(const char *path, const void *buf, size_t n, mode_t mode) {
     old = inspect(path, false);
     if (!mode)
       mode = old.st_mode & 0777;
+    if (old.st_size == (off_t)n && (old.st_mode & 07777) == mode) {
+      size_t size;
+      char *previous = read_file(path, &size);
+      bool identical = size == n && (!n || !memcmp(buf, previous, n));
+      free(previous);
+      if (identical) return;
+    }
   }
   // Staging is disposable. File-level undo paths cannot follow a directory
   // exchange, so only the two exchanges are journaled for a refresh.
@@ -221,6 +228,79 @@ void copy_file(const char *from, const char *to, mode_t mode) {
   put(to, data, n, mode);
   free(data);
 }
+// Keep exactly one previous software change. Only fixed managed paths
+// participate. Dashboard history and Telegram route refreshes are separate.
+#define LAST ETC "/software.previous"
+static const char *const managed[] = {
+  APP "/bin/mtproto-proxy", APP "/bin/tproxy-server", APP "/bin/webproxyctl",
+  APP "/bin/mtproxy-stats", APP "/bin/run-backend.sh", APP "/stats/index.html",
+  APP "/stats/dashboard.js", APP "/stats/dashboard.css", APP "/systemd/" DASH,
+  APP "/systemd/" STANDALONE, UNIT BACKEND, UNIT RELAY, UNIT REFRESH, UNIT DASH,
+  CONFIG, PROFILES, ENV, ETC "/dashboard.json", CURRENT "/bundle", FRAGMENT, NULL
+};
+static struct change *original(const char *path) {
+  struct change *first = NULL;
+  for (struct change *c = changes; c; c = c->next)
+    if (!c->dir && same(path, c->file)) first = c;
+  return first;
+}
+bool changed(const char *path) { return original(path) != NULL; }
+static char *fingerprint(const char *path) {
+  char *digest = output("sha256sum", "--", path);
+  require(strlen(digest) > 64, "Cannot fingerprint release.");
+  digest[64] = 0;
+  return digest;
+}
+void save_release(void) {
+  Json *manifest = json_object_new_object();
+  bool any = false;
+  for (int i = 0; managed[i]; ++i) {
+    const char *path = managed[i];
+    struct change *c = original(path);
+    if (!c) continue;
+    if (!any) directory(LAST, 0700);
+    any = true;
+    char *slot = fmt(LAST "/%d", i);
+    int mode = 0;
+    if (c->backup) {
+      mode = inspect(c->backup, false).st_mode & 0777;
+      require(mode, "Cannot save a file with mode 000.");
+      copy_file(c->backup, slot, 0600);
+    } else remove_file(slot);
+    Json *entry = json_object_new_object();
+    json_object_object_add(entry, "mode", json_object_new_int(mode));
+    setstr(entry, "current", fingerprint(path));
+    setstr(entry, "old", mode ? fingerprint(slot) : "");
+    json_object_object_add(manifest, path, entry);
+  }
+  if (any) write_text(LAST "/manifest", encode(manifest), 0600);
+  json_object_put(manifest);
+}
+void restore_release(void) {
+  private_file(LAST "/manifest");
+  Json *manifest = json(LAST "/manifest");
+  int restored = 0;
+  for (int i = 0; managed[i]; ++i) {
+    const char *path = managed[i];
+    Json *entry = get(manifest, path);
+    if (!entry) continue;
+    require(same(fingerprint(path), field(entry, "current")),
+            "Managed file changed after upgrade: %s. Restore from your backup.", path);
+    char *slot = fmt(LAST "/%d", i);
+    int mode = json_object_get_int(get(entry, "mode"));
+    require(mode >= 0 && mode <= 0777, "Invalid release permissions.");
+    if (mode) {
+      private_file(slot);
+      require(same(fingerprint(slot), field(entry, "old")), "Previous file failed verification.");
+      copy_file(slot, path, (mode_t) mode);
+    } else remove_file(path);
+    ++restored;
+  }
+  require(restored && restored == json_object_object_length(manifest), "Unsupported release manifest.");
+  remove_file(LAST "/manifest");
+  json_object_put(manifest);
+}
+
 void exchange_pairs(void) {
   checkpoint();
   syscheck(!renameat2(AT_FDCWD, STAGING, AT_FDCWD, PREVIOUS, RENAME_EXCHANGE), "Stage Telegram credentials");
@@ -329,6 +409,13 @@ char *fetch(const char *url, int seconds) {
     return NULL;
   }
   return r.data;
+}
+int caddy_version(void) {
+  char *s = output("caddy", "version");
+  int a = 0, b = 0;
+  if (*s == 'v')
+    s++;
+  return sscanf(s, "%d.%d", &a, &b) == 2 ? a * 100 + b : 0;
 }
 void validate_caddy(const char *file) {
   run("caddy", "validate", "--config", file, "--adapter", "caddyfile");

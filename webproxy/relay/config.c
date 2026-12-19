@@ -58,20 +58,21 @@ static bool json_string(struct mg_str json, const char *path, char *out, size_t 
   return valid;
 }
 
-static bool session_limit(struct mg_str json, size_t *limit) {
+static bool number_option(struct mg_str json, const char *name, size_t *setting,
+                          size_t fallback, size_t maximum) {
   int length = 0;
-  int offset = mg_json_get(json, "$.max_sessions", &length);
-  *limit = DEFAULT_MAX_SESSIONS;
+  int offset = mg_json_get(json, name, &length);
+  *setting = fallback;
   if (offset == MG_JSON_NOT_FOUND) return true;
-  if (offset < 0 || length < 1 || length > 4) return false;
+  if (offset < 0 || length < 1 || length > 5) return false;
   size_t value = 0;
   for (int i = 0; i < length; ++i) {
     unsigned char digit = (unsigned char) json.buf[offset + i];
     if (digit < '0' || digit > '9') return false;
     value = value * 10 + digit - '0';
   }
-  if (value == 0 || value > MAX_SESSION_LIMIT) return false;
-  *limit = value;
+  if (value == 0 || value > maximum) return false;
+  *setting = value;
   return true;
 }
 
@@ -192,7 +193,11 @@ bool load_config(struct config *config, const char *path, const char *profiles_o
   char base[PREFIX_LEN + 1] = "", mode[16] = "legacy";
   char root[PATH_MAX] = "", upstream[ADDRESS_LEN] = "";
   bool valid = load_json(path, &data, &json) &&
-      session_limit(json, &config->max_sessions) &&
+      number_option(json, "$.max_sessions", &config->max_sessions, DEFAULT_MAX_SESSIONS, MAX_SESSION_LIMIT) &&
+      number_option(json, "$.workers", &config->workers, 1, MAX_RELAY_WORKERS) &&
+      number_option(json, "$.worker_port", &config->worker_port, DEFAULT_WORKER_PORT, 65535) &&
+      number_option(json, "$.backend_base", &config->backend_base, 0, 65535) &&
+      number_option(json, "$.backend_port_start", &config->backend_port_start, 0, 65535) &&
       json_string(json, "$.public_hostname", config->hostname, sizeof(config->hostname)) &&
       json_string(json, "$.listen", listen, sizeof(listen)) &&
       json_string(json, "$.admin_listen", admin, sizeof(admin)) &&
@@ -224,6 +229,36 @@ bool load_config(struct config *config, const char *path, const char *profiles_o
   valid = fread(config->token_key, 1, KEY_LEN, key) == KEY_LEN && fgetc(key) == EOF && !ferror(key);
   fclose(key);
   if (!valid || !configure_auth(config) || !load_profiles(config, profiles_override ? profiles_override : profiles)) return false;
+  if (!!config->backend_base != !!config->backend_port_start) return false;
+  if (config->workers > 1) {
+    size_t back = config->backend_port_start;
+    size_t first = config->worker_port, last = first + config->workers - 2;
+    size_t back_last = back ? back + config->workers - 2 : 0;
+    if (last > 65535 || back_last > 65535 || (back && first <= back_last && back <= last) ||
+        strncmp(config->listen, "http://127.0.0.1:", 17) ||
+        strncmp(config->admin_listen, "http://127.0.0.1:", 17)) return false;
+    const char *endpoints[] = {config->listen, config->admin_listen, config->public_upstream};
+    for (size_t i = 0; i < sizeof(endpoints) / sizeof(*endpoints); ++i) {
+      const char *colon = strrchr(endpoints[i], ':');
+      if (!colon) continue;
+      size_t port = strtoul(colon + 1, NULL, 10);
+      if ((port >= first && port <= last) || (back && port >= back && port <= back_last)) return false;
+    }
+    bool backend_matches = !back;
+    char expected[ADDRESS_LEN];
+    snprintf(expected, sizeof(expected), "tcp://127.0.0.1:%zu", config->backend_base);
+    for (size_t i = 0; i < config->profile_count; ++i) {
+      const struct profile *profile = &config->profiles[i];
+      size_t port = strtoul(strrchr(profile->backend, ':') + 1, NULL, 10);
+      const char *stats = strrchr(profile->backend_stats, ':');
+      size_t stats_port = stats ? strtoul(stats + 1, NULL, 10) : 0;
+      if ((port >= first && port <= last) || (stats_port >= first && stats_port <= last) ||
+          (back && ((port >= back && port <= back_last) || (stats_port >= back && stats_port <= back_last))))
+        return false;
+      if (!strcmp(profile->backend, expected)) backend_matches = true;
+    }
+    if (!backend_matches) return false;
+  }
   const char *listen_suffix = strchr(config->listen, ':');
   const char *admin_suffix = strchr(config->admin_listen, ':');
   for (size_t i = 0; i < config->profile_count; ++i) {

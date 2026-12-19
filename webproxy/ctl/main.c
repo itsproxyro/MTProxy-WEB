@@ -7,6 +7,8 @@
 
 struct options opt = {.ports = {18180, 18181, 12398},
                       .native = -1,
+                      .backend_workers = -1,
+                      .backend_port_start = -1,
                       .mode = "plain",
                       .wait = 90,
                       .live = "/etc/caddy/Caddyfile"};
@@ -16,7 +18,9 @@ static void help(void) {
        "webproxyctl install --domain DOMAIN (--site-dir DIR | --site-upstream URL) [--enable-dd]\n"
        "webproxyctl upgrade [--theme NAME] [--stats-port PORT] [--proxy-tag TAG | --clear-proxy-tag] "
        "[--enable-dd] [--max-sessions N]\n"
-       "webproxyctl refresh | rollback | check [--public] | carrier MODE\n"
+       "Scale with start/install/upgrade --workers N [--worker-port PORT] [--max-sessions N]\n"
+       "                         [--backend-workers N] [--backend-port-start PORT]\n"
+       "webproxyctl refresh | rollback | rollback-software | check [--public] | carrier MODE\n"
        "webproxyctl check --websocket [--origin] [--secret-mode plain|dd]\n"
        "webproxyctl link [--secret-mode plain|dd]\n"
        "webproxyctl stats link | stats enable [--ip IP] [--update-caddy] [--native-port PORT|auto] "
@@ -81,7 +85,7 @@ static void parse(int argc, char **argv) {
        upgrade = same(opt.action, "upgrade"), link_cmd = same(opt.action, "link"),
        carrier = same(opt.action, "carrier"), dashboard = same(opt.action, "stats");
   require(start || install || upgrade || link_cmd || carrier || dashboard || same(opt.action, "check") ||
-              same(opt.action, "prepare") || same(opt.action, "refresh") || same(opt.action, "rollback"),
+              same(opt.action, "rollback-software") || same(opt.action, "prepare") || same(opt.action, "refresh") || same(opt.action, "rollback"),
           "Unknown command.");
   int i = 2;
   if (start || dashboard || carrier) {
@@ -146,7 +150,7 @@ static void parse(int argc, char **argv) {
       opt.ports[0] = port_number(value);
       opt.ports[1] = port_number(argv[i++]);
       opt.ports[2] = port_number(argv[i++]);
-    } else if (same(arg, "--carrier") && (install || start))
+    } else if (same(arg, "--carrier") && (install || start || upgrade))
       opt.carrier = value;
     else if (same(arg, "--theme") && (upgrade || start))
       opt.theme = value;
@@ -166,12 +170,20 @@ static void parse(int argc, char **argv) {
       opt.wait = numeric(value, 1, 600);
     else if (same(arg, "--stats-port") && (install || upgrade))
       opt.stats = port_number(value);
-    else if (same(arg, "--caddyfile") && (install || enable))
+    else if (same(arg, "--caddyfile") && (install || enable || start || upgrade || same(opt.action, "rollback-software")))
       opt.live = value;
-    else if (same(arg, "--caddy-admin") && (install || enable))
+    else if (same(arg, "--caddy-admin") && (install || enable || start || upgrade || same(opt.action, "rollback-software")))
       opt.admin = value;
-    else if (same(arg, "--max-sessions") && upgrade)
-      opt.max_sessions = numeric(value, 1, 1024);
+    else if (same(arg, "--max-sessions") && (start || install || upgrade))
+      opt.max_sessions = numeric(value, 1, MAX_SESSION_LIMIT);
+    else if (same(arg, "--workers") && (start || install || upgrade))
+      opt.workers = numeric(value, 1, MAX_RELAY_WORKERS);
+    else if (same(arg, "--worker-port") && (start || install || upgrade))
+      opt.worker_port = port_number(value);
+    else if (same(arg, "--backend-workers") && (start || install || upgrade))
+      opt.backend_workers = numeric(value, 0, MAX_WEB_BACKEND_WORKERS);
+    else if (same(arg, "--backend-port-start") && (start || install || upgrade))
+      opt.backend_port_start = numeric(value, 0, 65535);
     else if (same(arg, "--secret-mode") && (link_cmd || same(opt.action, "check")))
       opt.mode = value;
     else if (same(arg, "--ip") && (enable || http))
